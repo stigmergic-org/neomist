@@ -22,6 +22,9 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub managed_ipfs: bool,
     pub ipfs_gateway_port: u16,
+    /// When set (remote node mode), site content is proxied from this gateway
+    /// base URL instead of `http://127.0.0.1:{ipfs_gateway_port}`.
+    pub ipfs_gateway_url: Option<String>,
     pub ipfs_api_url: String,
     pub checkpoint_history: Arc<RwLock<VecDeque<String>>>,
 }

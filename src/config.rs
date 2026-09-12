@@ -40,6 +40,14 @@ pub struct AppConfig {
     pub dns_setup_installed: bool,
     #[serde(default = "default_helios_enabled")]
     pub helios_enabled: bool,
+    /// Override for the IPFS node RPC API base URL (e.g. "http://100.77.17.120:5050").
+    /// When set, NeoMist uses this node instead of probing/spinning up a local Kubo.
+    #[serde(default)]
+    pub ipfs_api_url: Option<String>,
+    /// Override for the IPFS gateway base URL (e.g. "http://100.77.17.120:8999").
+    /// When set, site content is proxied from this gateway.
+    #[serde(default)]
+    pub ipfs_gateway_url: Option<String>,
 }
 
 fn default_following_interval() -> u64 {
@@ -114,6 +122,8 @@ fn default_config() -> AppConfig {
         dns_setup_attempted: false,
         dns_setup_installed: false,
         helios_enabled: true,
+        ipfs_api_url: None,
+        ipfs_gateway_url: None,
     }
 }
 

@@ -336,10 +336,18 @@ fn init_services(
 
     let http_client = reqwest::Client::new();
     info!("Init: initializing IPFS");
+    let ipfs_api_override = config.ipfs_api_url.clone();
+    let ipfs_gateway_override = config.ipfs_gateway_url.clone();
     let kubo_manager = runtime
-        .block_on(ipfs::init_kubo(http_client.clone(), data_dir.clone()))
+        .block_on(ipfs::init_kubo(
+            http_client.clone(),
+            data_dir.clone(),
+            ipfs_api_override.clone(),
+            ipfs_gateway_override,
+        ))
         .wrap_err("Failed to initialize IPFS")?;
     let ipfs_gateway_port = kubo_manager.gateway_port();
+    let ipfs_gateway_url = kubo_manager.remote_gateway_url();
     let kubo_manager = Arc::new(kubo_manager);
     tray_state.set_kubo_manager(kubo_manager.clone());
 
@@ -397,7 +405,10 @@ fn init_services(
         http_client: http_client.clone(),
         managed_ipfs: kubo_manager.is_managed(),
         ipfs_gateway_port,
-        ipfs_api_url: "http://127.0.0.1:5001".to_string(),
+        ipfs_gateway_url,
+        ipfs_api_url: ipfs_api_override
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:5001".to_string()),
         checkpoint_history,
     };
 

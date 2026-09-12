@@ -36,11 +36,18 @@ pub struct KuboManager {
     repo_dir: Option<PathBuf>,
     child: Arc<Mutex<Option<Child>>>,
     offline: Arc<AtomicBool>,
+    /// When set, site content is proxied from this gateway base URL (remote node)
+    /// instead of `http://127.0.0.1:{gateway_port}`.
+    remote_gateway_url: Option<String>,
 }
 
 impl KuboManager {
     pub fn gateway_port(&self) -> u16 {
         self.gateway_port
+    }
+
+    pub fn remote_gateway_url(&self) -> Option<String> {
+        self.remote_gateway_url.clone()
     }
 
     pub fn is_managed(&self) -> bool {
@@ -166,11 +173,64 @@ async fn ensure_node_marker_block(state: &AppState) -> Result<String> {
     Ok(body.key)
 }
 
-pub async fn init_kubo(http_client: reqwest::Client, base_dir: PathBuf) -> Result<KuboManager> {
+pub async fn init_kubo(
+    http_client: reqwest::Client,
+    base_dir: PathBuf,
+    remote_api_url: Option<String>,
+    remote_gateway_url: Option<String>,
+) -> Result<KuboManager> {
+    // Remote node mode: settings point at an external IPFS node (e.g. the s2h
+    // Kubo over the tailnet). Skip the local probe / managed download entirely.
+    if let Some(raw_api_url) = remote_api_url {
+        let api_url = raw_api_url.trim_end_matches('/').to_string();
+        tracing::info!("Using remote IPFS node (API {api_url})");
+        let version_url = format!("{api_url}/api/v0/version");
+        let response = http_client
+            .post(&version_url)
+            .send()
+            .await
+            .wrap_err_with(|| format!("Remote IPFS node unreachable at {version_url}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            return Err(eyre::eyre!(
+                "Remote IPFS node at {api_url} returned status {status} on /api/v0/version"
+            ));
+        }
+        tracing::info!("Remote IPFS node is reachable");
+
+        let gateway_port = fetch_gateway_port(&http_client, &api_url).await.unwrap_or(8080);
+        let remote_gateway_url = match remote_gateway_url {
+            Some(url) => {
+                tracing::info!("Using remote IPFS gateway {url}");
+                Some(url.trim_end_matches('/').to_string())
+            }
+            None => {
+                // Derive from the node's advertised gateway port, but warn: that
+                // address may live on the remote host and not be reachable here.
+                tracing::warn!(
+                    "No ipfs_gateway_url set; using gateway port {gateway_port}. \
+                     If the remote node's gateway is not reachable from this machine, \
+                     set ipfs_gateway_url in settings."
+                );
+                Some(format!("http://127.0.0.1:{gateway_port}"))
+            }
+        };
+        return Ok(KuboManager {
+            gateway_port,
+            ipfs_path: None,
+            repo_dir: None,
+            child: Arc::new(Mutex::new(None)),
+            offline: Arc::new(AtomicBool::new(false)),
+            remote_gateway_url,
+        });
+    }
+
     tracing::info!("Starting IPFS (kubo)");
     tracing::info!("Checking for existing IPFS API on port {IPFS_API_PORT}");
     if check_existing_ipfs(&http_client).await {
-        let gateway_port = fetch_gateway_port(&http_client).await.unwrap_or(8080);
+        let gateway_port = fetch_gateway_port(&http_client, "http://127.0.0.1:5001")
+            .await
+            .unwrap_or(8080);
         tracing::info!("Using existing IPFS on port {IPFS_API_PORT} (gateway {gateway_port})");
         return Ok(KuboManager {
             gateway_port,
@@ -178,6 +238,7 @@ pub async fn init_kubo(http_client: reqwest::Client, base_dir: PathBuf) -> Resul
             repo_dir: None,
             child: Arc::new(Mutex::new(None)),
             offline: Arc::new(AtomicBool::new(false)),
+            remote_gateway_url: None,
         });
     }
 
@@ -201,6 +262,7 @@ pub async fn init_kubo(http_client: reqwest::Client, base_dir: PathBuf) -> Resul
         repo_dir: Some(repo_dir),
         child: Arc::new(Mutex::new(Some(child))),
         offline: Arc::new(AtomicBool::new(false)),
+        remote_gateway_url: None,
     })
 }
 
@@ -214,8 +276,11 @@ async fn check_existing_ipfs(http_client: &reqwest::Client) -> bool {
         .unwrap_or(false)
 }
 
-async fn fetch_gateway_port(http_client: &reqwest::Client) -> Result<u16> {
-    let url = format!("http://127.0.0.1:{IPFS_API_PORT}/api/v0/config?arg=Addresses.Gateway");
+async fn fetch_gateway_port(http_client: &reqwest::Client, api_base: &str) -> Result<u16> {
+    let url = format!(
+        "{}/api/v0/config?arg=Addresses.Gateway",
+        api_base.trim_end_matches('/')
+    );
     let response: serde_json::Value = http_client
         .post(url)
         .send()

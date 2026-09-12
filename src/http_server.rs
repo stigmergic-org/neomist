@@ -708,11 +708,18 @@ async fn proxy_ipfs_gateway(
     let host_only = host_without_port(&host);
     let request_path = parts.uri.path().to_string();
 
-    let mut url = format!(
-        "http://{host_only}:{}{}",
-        state.ipfs_gateway_port,
-        request_path
-    );
+    let mut url = match state.ipfs_gateway_url.clone() {
+        Some(base) => format!(
+            "{}{}",
+            base.trim_end_matches('/'),
+            request_path
+        ),
+        None => format!(
+            "http://{host_only}:{}{}",
+            state.ipfs_gateway_port,
+            request_path
+        ),
+    };
     if let Some(query) = parts.uri.query() {
         url.push('?');
         url.push_str(query);
