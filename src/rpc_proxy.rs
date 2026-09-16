@@ -57,6 +57,8 @@ async fn execution_proxy_handler(State(state): State<RpcProxyState>, body: Bytes
             .unwrap();
     }
 
+    let mut last_rpc_error: Option<(StatusCode, Bytes)> = None;
+
     for rpc in rpcs {
         let req = state
             .http_client
@@ -70,11 +72,16 @@ async fn execution_proxy_handler(State(state): State<RpcProxyState>, body: Bytes
             if res.status().is_success() {
                 let status = res.status();
                 let bytes = res.bytes().await.unwrap_or_default();
-                return Response::builder()
-                    .status(status)
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(bytes))
-                    .unwrap();
+                if is_json_rpc_error(&bytes) {
+                    warn!(
+                        "Execution proxy: {} returned JSON-RPC error, trying next: {}",
+                        rpc,
+                        String::from_utf8_lossy(&bytes)
+                    );
+                    last_rpc_error = Some((status, bytes));
+                    continue;
+                }
+                return json_response(status, bytes);
             } else {
                 warn!("Execution proxy: {} returned status {}", rpc, res.status());
             }
@@ -83,12 +90,30 @@ async fn execution_proxy_handler(State(state): State<RpcProxyState>, body: Bytes
         }
     }
 
+    if let Some((status, bytes)) = last_rpc_error {
+        return json_response(status, bytes);
+    }
+
     Response::builder()
         .status(StatusCode::BAD_GATEWAY)
         .body(axum::body::Body::from(
             "All configured execution RPCs failed",
         ))
         .unwrap()
+}
+
+fn json_response(status: StatusCode, bytes: Bytes) -> Response {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(bytes))
+        .unwrap()
+}
+
+fn is_json_rpc_error(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .map(|value| value.get("error").is_some())
+        .unwrap_or(false)
 }
 
 async fn consensus_proxy_handler(State(state): State<RpcProxyState>, req: Request) -> Response {
@@ -167,4 +192,23 @@ async fn consensus_proxy_handler(State(state): State<RpcProxyState>, req: Reques
             "All configured consensus RPCs failed",
         ))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_json_rpc_error;
+
+    #[test]
+    fn detects_json_rpc_error_bodies() {
+        assert!(is_json_rpc_error(
+            br#"{"jsonrpc":"2.0","error":{"code":1,"message":"evm error"},"id":1}"#
+        ));
+        assert!(!is_json_rpc_error(
+            br#"{"jsonrpc":"2.0","result":"0x1","id":1}"#
+        ));
+        assert!(!is_json_rpc_error(
+            br#"[{"jsonrpc":"2.0","result":"0x1","id":1}]"#
+        ));
+        assert!(!is_json_rpc_error(b"not json"));
+    }
 }

@@ -351,29 +351,29 @@ fn init_services(
     let kubo_manager = Arc::new(kubo_manager);
     tray_state.set_kubo_manager(kubo_manager.clone());
 
-    // In direct mode, the ENS provider and the /rpc proxy both talk straight to the
-    // user's execution node. In Helios mode they talk to Helios at HELIOS_RPC_ADDR.
+    let shared_config = Arc::new(tokio::sync::RwLock::new(config.clone()));
+
+    let proxy_port = runtime
+        .block_on(rpc_proxy::run_internal_proxy(shared_config.clone(), http_client.clone()))
+        .wrap_err("Failed to start internal RPC proxy")?;
+
+    // In direct mode, the ENS provider and the /rpc proxy talk to the internal proxy,
+    // which falls back across execution_rpcs. In Helios mode they talk to Helios at
+    // HELIOS_RPC_ADDR, and Helios itself uses the internal proxy.
     let rpc_url = if config.helios_enabled {
         format!("http://{HELIOS_RPC_ADDR}")
     } else {
-        config
-            .execution_rpcs
-            .first()
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("helios_enabled is false but no execution_rpcs configured"))?
+        if config.execution_rpcs.is_empty() {
+            return Err(eyre::eyre!("helios_enabled is false but no execution_rpcs configured"));
+        }
+        format!("http://127.0.0.1:{proxy_port}/execution")
     };
 
     let ens_provider = ProviderBuilder::new()
         .connect_http(Url::parse(&rpc_url)?)
         .erased();
 
-    let shared_config = Arc::new(tokio::sync::RwLock::new(config.clone()));
-
     let helios_runtime = if config.helios_enabled {
-        let proxy_port = runtime
-            .block_on(rpc_proxy::run_internal_proxy(shared_config.clone(), http_client.clone()))
-            .wrap_err("Failed to start internal RPC proxy")?;
-
         info!("Init: building Helios client");
         let helios_runtime = Arc::new(
             runtime
@@ -413,7 +413,7 @@ fn init_services(
     };
 
     if !config.helios_enabled {
-        info!("Init: Helios disabled; ENS resolves directly against execution RPC");
+        info!("Init: Helios disabled; ENS resolves via execution RPC fallback proxy");
     }
 
     let dns_port = dns::dns_port()?;
