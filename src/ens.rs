@@ -7,7 +7,7 @@ use alloy::sol;
 use alloy::sol_types::{SolCall, SolError};
 use axum::body::Body;
 use axum::http::Method;
-use axum::http::{Request, Response, StatusCode, header::HOST};
+use axum::http::{HeaderValue, Request, Response, StatusCode, header::HOST};
 use eyre::{Report, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -110,10 +110,30 @@ impl ResolvedContenthash {
         }
     }
 
-    pub fn gateway_url(&self, gateway_port: u16, path: &str) -> String {
+    pub fn gateway_url(
+        &self,
+        gateway_port: u16,
+        remote_gateway_url: Option<&str>,
+        path: &str,
+    ) -> String {
+        if let Some(base) = remote_gateway_url {
+            return format!(
+                "{}{}{path}",
+                base.trim_end_matches('/'),
+                self.gateway_path_prefix()
+            );
+        }
         match self {
             Self::Ipfs(cid) => format!("http://{cid}.ipfs.localhost:{gateway_port}{path}"),
             Self::Ipns(name) => format!("http://127.0.0.1:{gateway_port}/ipns/{name}{path}"),
+        }
+    }
+
+    /// Path-gateway prefix (`/ipfs/<cid>` or `/ipns/<name>`) used with a remote gateway.
+    pub fn gateway_path_prefix(&self) -> String {
+        match self {
+            Self::Ipfs(cid) => format!("/ipfs/{cid}"),
+            Self::Ipns(name) => format!("/ipns/{name}"),
         }
     }
 
@@ -298,7 +318,15 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
         warn!("Snapshot access update failed for {ens_name}: {err}");
     }
 
-    let mut url = contenthash.gateway_url(state.ipfs_gateway_port, path);
+    let remote_gateway_url = state.ipfs_gateway_url.as_deref();
+    let mut url = contenthash.gateway_url(state.ipfs_gateway_port, remote_gateway_url, path);
+    // A remote path gateway redirects to `/ipfs/<cid>/dir/`; strip that prefix so the
+    // browser stays on the `.eth` origin.
+    let location_prefixes = remote_gateway_url.map(|base| {
+        let relative = contenthash.gateway_path_prefix();
+        let absolute = format!("{}{relative}", base.trim_end_matches('/'));
+        (absolute, relative)
+    });
     if let Some(query) = query {
         url.push('?');
         url.push_str(query);
@@ -370,6 +398,18 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
             || name_str.eq_ignore_ascii_case("upgrade")
         {
             return None;
+        }
+        if name_str.eq_ignore_ascii_case("location")
+            && let Some((absolute, relative)) = location_prefixes.as_ref()
+            && let Ok(raw) = value.to_str()
+            && let Some(rest) = raw
+                .strip_prefix(absolute.as_str())
+                .or_else(|| raw.strip_prefix(relative.as_str()))
+        {
+            let rewritten = if rest.is_empty() { "/" } else { rest };
+            if let Ok(rewritten) = HeaderValue::from_str(rewritten) {
+                return Some((name.clone(), rewritten));
+            }
         }
         Some((name.clone(), value.clone()))
     })
@@ -1502,6 +1542,34 @@ mod tests {
     };
     use alloy::primitives::Bytes as AlloyBytes;
     use cid::{Cid, multihash::{Code, MultihashDigest}};
+
+    #[test]
+    fn gateway_url_uses_local_subdomain_gateway_by_default() {
+        let ipfs = ResolvedContenthash::Ipfs("bafyroot".to_string());
+        let ipns = ResolvedContenthash::Ipns("example.eth".to_string());
+        assert_eq!(
+            ipfs.gateway_url(8080, None, "/index.html"),
+            "http://bafyroot.ipfs.localhost:8080/index.html"
+        );
+        assert_eq!(
+            ipns.gateway_url(8080, None, "/"),
+            "http://127.0.0.1:8080/ipns/example.eth/"
+        );
+    }
+
+    #[test]
+    fn gateway_url_uses_remote_path_gateway_when_configured() {
+        let ipfs = ResolvedContenthash::Ipfs("bafyroot".to_string());
+        let ipns = ResolvedContenthash::Ipns("example.eth".to_string());
+        assert_eq!(
+            ipfs.gateway_url(8080, Some("https://ipfs.example.dev/"), "/index.html"),
+            "https://ipfs.example.dev/ipfs/bafyroot/index.html"
+        );
+        assert_eq!(
+            ipns.gateway_url(8080, Some("https://ipfs.example.dev"), "/"),
+            "https://ipfs.example.dev/ipns/example.eth/"
+        );
+    }
 
     #[test]
     fn detects_offline_lookup_failures() {

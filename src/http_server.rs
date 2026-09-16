@@ -689,6 +689,7 @@ async fn proxy_ipfs_api(State(state): State<AppState>, request: Request<Body>) -
         "IPFS request failed",
         "IPFS response failed",
         None,
+        None,
     )
     .await
 }
@@ -708,12 +709,21 @@ async fn proxy_ipfs_gateway(
     let host_only = host_without_port(&host);
     let request_path = parts.uri.path().to_string();
 
-    let mut url = match state.ipfs_gateway_url.clone() {
-        Some(base) => format!(
-            "{}{}",
-            base.trim_end_matches('/'),
-            request_path
-        ),
+    let mut location_prefixes = None;
+    let mut url = match state.ipfs_gateway_url.as_deref() {
+        Some(base) => {
+            // Remote path gateways cannot see the `<cid>.ipfs.localhost` subdomain, so
+            // move the label into the path and strip it again from redirects.
+            let base = base.trim_end_matches('/');
+            match subdomain_gateway_path_prefix(host_only) {
+                Some(prefix) => {
+                    let url = format!("{base}{prefix}{request_path}");
+                    location_prefixes = Some((format!("{base}{prefix}"), prefix));
+                    url
+                }
+                None => format!("{base}{request_path}"),
+            }
+        }
         None => format!(
             "http://{host_only}:{}{}",
             state.ipfs_gateway_port,
@@ -737,6 +747,7 @@ async fn proxy_ipfs_gateway(
             title: "Content load failed",
             summary: "NeoMist could not load content from local Kubo gateway.",
         }),
+        location_prefixes,
     )
     .await;
 
@@ -747,6 +758,19 @@ async fn proxy_ipfs_gateway(
     response
 }
 
+/// Maps `<label>.ipfs.localhost` / `<label>.ipns.localhost` to `/ipfs/<label>` / `/ipns/<label>`.
+fn subdomain_gateway_path_prefix(host_only: &str) -> Option<String> {
+    for namespace in ["ipfs", "ipns"] {
+        if let Some(label) = host_only.strip_suffix(&format!(".{namespace}.localhost"))
+            && !label.is_empty()
+            && !label.contains('.')
+        {
+            return Some(format!("/{namespace}/{label}"));
+        }
+    }
+    None
+}
+
 async fn proxy_ipfs_request(
     parts: axum::http::request::Parts,
     body: Body,
@@ -754,6 +778,7 @@ async fn proxy_ipfs_request(
     request_error: &'static str,
     response_error: &'static str,
     error_page: Option<ProxySiteErrorContext>,
+    location_prefixes: Option<(String, String)>,
 ) -> Response<Body> {
     let wants_html_error_page = error_page
         .as_ref()
@@ -835,6 +860,18 @@ async fn proxy_ipfs_request(
             || name_str.eq_ignore_ascii_case("upgrade")
         {
             return None;
+        }
+        if name_str.eq_ignore_ascii_case("location")
+            && let Some((absolute, relative)) = location_prefixes.as_ref()
+            && let Ok(raw) = value.to_str()
+            && let Some(rest) = raw
+                .strip_prefix(absolute.as_str())
+                .or_else(|| raw.strip_prefix(relative.as_str()))
+        {
+            let rewritten = if rest.is_empty() { "/" } else { rest };
+            if let Ok(rewritten) = HeaderValue::from_str(rewritten) {
+                return Some((name.clone(), rewritten));
+            }
         }
         Some((name.clone(), value.clone()))
     })
@@ -1113,6 +1150,21 @@ fn build_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maps_subdomain_gateway_hosts_to_path_prefixes() {
+        use super::subdomain_gateway_path_prefix;
+        assert_eq!(
+            subdomain_gateway_path_prefix("bafyroot.ipfs.localhost").as_deref(),
+            Some("/ipfs/bafyroot")
+        );
+        assert_eq!(
+            subdomain_gateway_path_prefix("k51name.ipns.localhost").as_deref(),
+            Some("/ipns/k51name")
+        );
+        assert_eq!(subdomain_gateway_path_prefix("ipfs.localhost"), None);
+        assert_eq!(subdomain_gateway_path_prefix("neomist.localhost"), None);
+    }
+
     use super::is_loopback_peer;
     use super::request_origin_matches_neomist_ui;
     use super::url_header_matches_rpc_origin;
