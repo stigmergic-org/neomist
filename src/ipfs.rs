@@ -21,7 +21,7 @@ use crate::state::AppState;
 const KUBO_VERSION: &str = "v0.43.2";
 const IPFS_API_PORT: u16 = 5001;
 const MANAGED_GATEWAY_PORT: u16 = 58080;
-const KUBO_DIST_BASE: &str = "https://dist.ipfs.tech/kubo";
+const KUBO_DIST_BASE: &str = "https://github.com/ipfs/kubo/releases/download";
 const NEOMIST_NODE_MARKER: &str = "neomist-node";
 
 #[derive(Debug, serde::Deserialize)]
