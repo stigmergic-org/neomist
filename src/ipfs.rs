@@ -102,6 +102,94 @@ pub fn bundled_kubo_version() -> &'static str {
     KUBO_VERSION
 }
 
+/// Translate a gateway redirect only when it stays within the same content root.
+pub(crate) fn rewrite_gateway_location(
+    request_url: &reqwest::Url,
+    content_root: &str,
+    location: &str,
+) -> Option<axum::http::HeaderValue> {
+    let root = reqwest::Url::parse(content_root).ok()?;
+    let target = request_url.join(location).ok()?;
+    if target.origin() != root.origin() {
+        return None;
+    }
+
+    let path = target.path().strip_prefix(root.path())?;
+    if !path.is_empty() && (!path.starts_with('/') || path.starts_with("//")) {
+        return None;
+    }
+    let mut rewritten = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    if let Some(query) = target.query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    if let Some(fragment) = target.fragment() {
+        rewritten.push('#');
+        rewritten.push_str(fragment);
+    }
+    axum::http::HeaderValue::from_str(&rewritten).ok()
+}
+
+pub(crate) fn ipfs_proxy_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    Some(CLIENT.get_or_init(|| client))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_only_redirects_within_the_same_content_root() {
+        let root = "https://gateway.example/prefix/ipfs/bafyroot";
+        let request = reqwest::Url::parse(&format!("{root}/dir")).unwrap();
+        for location in [
+            "dir/?a=1#section",
+            "/prefix/ipfs/bafyroot/dir/?a=1#section",
+            "https://gateway.example/prefix/ipfs/bafyroot/dir/?a=1#section",
+        ] {
+            assert_eq!(
+                rewrite_gateway_location(&request, root, location).unwrap(),
+                "/dir/?a=1#section"
+            );
+        }
+        for location in [
+            "https://other.example/prefix/ipfs/bafyroot/dir/",
+            "/prefix/ipfs/bafyroot-other/dir/",
+            "/prefix/ipfs/bafyroot/../other/dir/",
+            "/prefix/ipfs/bafyroot//other.example/",
+        ] {
+            assert!(rewrite_gateway_location(&request, root, location).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn configures_remote_kubo_without_requiring_it_to_be_reachable() {
+        let gateway = "http://127.0.0.1:1/gateway".to_string();
+        let manager = init_kubo(
+            reqwest::Client::new(),
+            PathBuf::new(),
+            Some(("http://127.0.0.1:1".to_string(), gateway.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(!manager.is_managed());
+        assert_eq!(manager.remote_gateway_url(), Some(gateway));
+    }
+}
+
 pub async fn announce_node_provider_once(state: &AppState) -> Result<String> {
     announce_node_provider(state).await
 }
@@ -176,52 +264,21 @@ async fn ensure_node_marker_block(state: &AppState) -> Result<String> {
 pub async fn init_kubo(
     http_client: reqwest::Client,
     base_dir: PathBuf,
-    remote_api_url: Option<String>,
-    remote_gateway_url: Option<String>,
+    remote_urls: Option<(String, String)>,
 ) -> Result<KuboManager> {
     // Remote node mode: settings point at an external IPFS node (e.g. the s2h
     // Kubo over the tailnet). Skip the local probe / managed download entirely.
-    if let Some(raw_api_url) = remote_api_url {
-        let api_url = raw_api_url.trim_end_matches('/').to_string();
-        tracing::info!("Using remote IPFS node (API {api_url})");
-        let version_url = format!("{api_url}/api/v0/version");
-        let response = http_client
-            .post(&version_url)
-            .send()
-            .await
-            .wrap_err_with(|| format!("Remote IPFS node unreachable at {version_url}"))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            return Err(eyre::eyre!(
-                "Remote IPFS node at {api_url} returned status {status} on /api/v0/version"
-            ));
-        }
-        tracing::info!("Remote IPFS node is reachable");
-
-        let gateway_port = fetch_gateway_port(&http_client, &api_url).await.unwrap_or(8080);
-        let remote_gateway_url = match remote_gateway_url {
-            Some(url) => {
-                tracing::info!("Using remote IPFS gateway {url}");
-                Some(url.trim_end_matches('/').to_string())
-            }
-            None => {
-                // Derive from the node's advertised gateway port, but warn: that
-                // address may live on the remote host and not be reachable here.
-                tracing::warn!(
-                    "No ipfs_gateway_url set; using gateway port {gateway_port}. \
-                     If the remote node's gateway is not reachable from this machine, \
-                     set ipfs_gateway_url in settings."
-                );
-                Some(format!("http://127.0.0.1:{gateway_port}"))
-            }
-        };
+    if let Some((_, gateway_url)) = remote_urls {
+        // Never block startup (including Settings) on a remote IPFS endpoint.
+        // Individual IPFS operations report errors if the node is unavailable.
+        tracing::info!("Using configured remote IPFS node and gateway");
         return Ok(KuboManager {
-            gateway_port,
+            gateway_port: 8080, // Only used when there is no remote gateway URL.
             ipfs_path: None,
             repo_dir: None,
             child: Arc::new(Mutex::new(None)),
             offline: Arc::new(AtomicBool::new(false)),
-            remote_gateway_url,
+            remote_gateway_url: Some(gateway_url),
         });
     }
 

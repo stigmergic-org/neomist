@@ -2982,6 +2982,8 @@ function SettingsPage() {
     const timer = setTimeout(async () => {
       const cleanExecRpcs = executionRpcs.map(r => r.trim()).filter(Boolean);
       const cleanConsensusRpcs = consensusRpcs.map(r => r.trim()).filter(Boolean);
+      const cleanIpfsApi = ipfsApiUrl.trim();
+      const cleanIpfsGateway = ipfsGatewayUrl.trim();
       
       if (cleanExecRpcs.length === 0 || (heliosEnabled && cleanConsensusRpcs.length === 0)) {
         setStatus({
@@ -2990,6 +2992,11 @@ function SettingsPage() {
             ? 'At least one Consensus and Execution RPC is required when Helios is enabled.'
             : 'At least one Execution RPC is required.',
         });
+        return;
+      }
+
+      if (Boolean(cleanIpfsApi) !== Boolean(cleanIpfsGateway)) {
+        setStatus({ type: 'error', message: 'Enter both IPFS URLs or leave both blank.' });
         return;
       }
 
@@ -3006,8 +3013,8 @@ function SettingsPage() {
             show_tray_gas_price: showTrayGasPrice,
             helios_enabled: heliosEnabled,
             start_on_login: startOnLogin,
-            ipfs_api_url: ipfsApiUrl.trim() ? ipfsApiUrl.trim() : null,
-            ipfs_gateway_url: ipfsGatewayUrl.trim() ? ipfsGatewayUrl.trim() : null,
+            ipfs_api_url: cleanIpfsApi || null,
+            ipfs_gateway_url: cleanIpfsGateway || null,
           }),
         });
 
@@ -3141,8 +3148,8 @@ function SettingsPage() {
                     <label className="block text-sm font-medium">Local RPC</label>
                     <p className="mt-2 max-w-2xl text-sm text-base-content/55">
                       {heliosEnabled
-                        ? 'NeoMist exposes a local JSON-RPC endpoint backed by Helios. Requests stay on this machine and use your configured consensus and execution fallbacks.'
-                        : 'NeoMist exposes a local JSON-RPC endpoint that forwards directly to your first configured execution RPC while Helios is disabled.'}
+                        ? 'NeoMist exposes a local JSON-RPC endpoint backed by Helios, which uses your configured consensus and execution endpoints.'
+                        : 'NeoMist sends requests to your first execution RPC and can try fallbacks for read requests.'}
                     </p>
                   </div>
 
@@ -3176,7 +3183,7 @@ function SettingsPage() {
                 <div>
                   <p className="text-sm font-medium">Enable Helios</p>
                   <p className="mt-1 text-xs text-base-content/50">
-                    Disable if you want NeoMist to forward directly to your first execution RPC. Requires app restart to take effect.
+                    With Helios off, NeoMist trusts answers from your configured execution RPCs, including fallbacks, without independently verifying them. Requires app restart to take effect.
                   </p>
                 </div>
                 <input
@@ -3355,12 +3362,14 @@ function SettingsPage() {
                 />
               </div>
 
-              {ipfsApiUrl.trim() && (
-                <p className="text-xs text-base-content/50">
-                  When set, NeoMist will NOT download or start a local Kubo node.
-                  Leave both fields empty to use the built-in local node.
-                </p>
-              )}
+              <p className="text-xs text-base-content/60">
+                Enter both URLs to skip local Kubo, or leave both empty to use local Kubo.
+              </p>
+              <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm">
+                Use an IPFS node and gateway you control over HTTPS or a protected private network.
+                The gateway can see which content you request, and NeoMist does not independently
+                verify that the pages it serves match the requested IPFS content.
+              </p>
             </div>
           </div>
 

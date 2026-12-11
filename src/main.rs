@@ -106,6 +106,7 @@ Options:
   -h, --help  Print help
 ";
 
+#[derive(Debug)]
 enum CliCommand {
     Run,
     ShowHelp(&'static str),
@@ -336,15 +337,16 @@ fn init_services(
 
     let http_client = reqwest::Client::new();
     info!("Init: initializing IPFS");
-    let ipfs_api_override = config.ipfs_api_url.clone();
-    let ipfs_gateway_override = config.ipfs_gateway_url.clone();
+    let remote_ipfs = match config.remote_ipfs_urls() {
+        Ok(urls) => urls,
+        Err(err) => {
+            warn!("Ignoring invalid remote IPFS settings; correct them in Settings: {err}");
+            None
+        }
+    };
+    let ipfs_api_override = remote_ipfs.as_ref().map(|(api, _)| api.clone());
     let kubo_manager = runtime
-        .block_on(ipfs::init_kubo(
-            http_client.clone(),
-            data_dir.clone(),
-            ipfs_api_override.clone(),
-            ipfs_gateway_override,
-        ))
+        .block_on(ipfs::init_kubo(http_client.clone(), data_dir.clone(), remote_ipfs))
         .wrap_err("Failed to initialize IPFS")?;
     let ipfs_gateway_port = kubo_manager.gateway_port();
     let ipfs_gateway_url = kubo_manager.remote_gateway_url();
@@ -354,7 +356,11 @@ fn init_services(
     let shared_config = Arc::new(tokio::sync::RwLock::new(config.clone()));
 
     let proxy_port = runtime
-        .block_on(rpc_proxy::run_internal_proxy(shared_config.clone(), http_client.clone()))
+        .block_on(rpc_proxy::run_internal_proxy(
+            shared_config.clone(),
+            http_client.clone(),
+            config.helios_enabled,
+        ))
         .wrap_err("Failed to start internal RPC proxy")?;
 
     // In direct mode, the ENS provider and the /rpc proxy talk to the internal proxy,
@@ -406,9 +412,7 @@ fn init_services(
         managed_ipfs: kubo_manager.is_managed(),
         ipfs_gateway_port,
         ipfs_gateway_url,
-        ipfs_api_url: ipfs_api_override
-            .clone()
-            .unwrap_or_else(|| "http://127.0.0.1:5001".to_string()),
+        ipfs_api_url: ipfs_api_override.unwrap_or_else(|| "http://127.0.0.1:5001".to_string()),
         checkpoint_history,
     };
 

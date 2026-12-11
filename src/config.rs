@@ -50,6 +50,41 @@ pub struct AppConfig {
     pub ipfs_gateway_url: Option<String>,
 }
 
+impl AppConfig {
+    pub fn remote_ipfs_urls(&self) -> Result<Option<(String, String)>> {
+        fn base_url(value: &str, field: &str) -> Result<String> {
+            let url = url::Url::parse(value.trim())
+                .map_err(|_| eyre::eyre!("{field} must be a valid HTTP(S) URL"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                eyre::bail!(
+                    "{field} must be an HTTP(S) base URL without credentials, a query, or a fragment"
+                );
+            }
+            Ok(url.as_str().trim_end_matches('/').to_string())
+        }
+
+        match (
+            self.ipfs_api_url.as_deref(),
+            self.ipfs_gateway_url.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(api), Some(gateway)) => Ok(Some((
+                base_url(api, "IPFS API URL")?,
+                base_url(gateway, "IPFS Gateway URL")?,
+            ))),
+            _ => Err(eyre::eyre!(
+                "Set both IPFS URLs to use a remote node, or leave both blank to use local Kubo"
+            )),
+        }
+    }
+}
+
 fn default_following_interval() -> u64 {
     30
 }
@@ -124,6 +159,33 @@ fn default_config() -> AppConfig {
         helios_enabled: true,
         ipfs_api_url: None,
         ipfs_gateway_url: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_ipfs_requires_two_valid_base_urls_or_neither() {
+        let mut config = default_config();
+        assert_eq!(config.remote_ipfs_urls().unwrap(), None);
+        config.ipfs_gateway_url = Some("https://gateway.example/prefix/".into());
+        assert!(config.remote_ipfs_urls().is_err());
+        config.ipfs_api_url = Some("not a URL".into());
+        assert!(config.remote_ipfs_urls().is_err());
+        config.ipfs_api_url = Some("http://node.example:5001/?key=abc".into());
+        assert!(config.remote_ipfs_urls().is_err());
+        config.ipfs_api_url = Some("http://node.example:5001/".into());
+        assert_eq!(
+            config.remote_ipfs_urls().unwrap(),
+            Some((
+                "http://node.example:5001".into(),
+                "https://gateway.example/prefix".into()
+            ))
+        );
+        config.ipfs_gateway_url = None;
+        assert!(config.remote_ipfs_urls().is_err());
     }
 }
 
