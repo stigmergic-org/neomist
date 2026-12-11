@@ -18,7 +18,7 @@ use url::form_urlencoded;
 
 use crate::state::AppState;
 
-const KUBO_VERSION: &str = "v0.41.0";
+const KUBO_VERSION: &str = "v0.43.2";
 const IPFS_API_PORT: u16 = 5001;
 const MANAGED_GATEWAY_PORT: u16 = 58080;
 const KUBO_DIST_BASE: &str = "https://dist.ipfs.tech/kubo";
@@ -599,25 +599,25 @@ fn kubo_platform_target() -> Result<(String, String)> {
 fn kubo_expected_sha512(os: &str, arch: &str) -> Result<&'static str> {
     match (normalized_kubo_version(KUBO_VERSION), os, arch) {
         (
-            "0.41.0",
+            "0.43.2",
             "linux",
             "amd64",
-        ) => Ok("5c0f3dba6d29d30e3f3cfdbf7f7b05c228167d21211207b9c17a106f5c846d33895cd42a618eed989073b48af4a870df7f1f6c86a052796b02ea79767b66e4ef"),
+        ) => Ok("ff9c6ad1220d1eab0eb77b891c02ef986199a730f4ee0b801fc71713c47a799fa98f25d591f628d79427abc26cf7391d78e38ac5424df031b58833436c7eae94"),
         (
-            "0.41.0",
+            "0.43.2",
             "linux",
             "arm64",
-        ) => Ok("443a205d97dad590a6828e6ce994421b4fd6fa55feb9173c79b7b533b9d2c39646f0bfe2b9bcc3c6e25fe7876eae335586fddcfeefd48b2beb48c522d9713032"),
+        ) => Ok("786fb5d0b81f1cefa5c29bd20d773b1b0352aa35d33c98dc24daac956246c14398b97be3f3510c0578e5d14334a4f9e39f6ecee8b778db072bca98ea7cc938fd"),
         (
-            "0.41.0",
+            "0.43.2",
             "darwin",
             "amd64",
-        ) => Ok("f4c8cd6037791fcad2aa5e79f39268141df2ffe91710956499e813b77d2ad49de84e9cb52426fb8e006a52f6cf9a5ea1dc1964acf860d4c3b7c9e756c4e59f54"),
+        ) => Ok("e9ebba690262a242fde4c9fd11dae3231120822633f3cf3d28f58ffa102ba9e048ff7c2503132be8a30b5d0481683ace24790c9cd80dd367b9d8439e149bd276"),
         (
-            "0.41.0",
+            "0.43.2",
             "darwin",
             "arm64",
-        ) => Ok("a44b7f00e21ac322dbe018bc56c7dbca6b3bde2404853041d6365439fe055bfaf97a9215c95c3b389d7e04c93233f00a65b14d5bdaa01d9854c039852831eb84"),
+        ) => Ok("ff132000696e70395c5075ab5d6ffbbbde34fe9f9f19f2b57b6f0d571fa7535bbc001c6ec5d541bfa2a8a8c02c646d8bc0e8ab39eb84aaff134dda3e338f7d7f"),
         _ => Err(eyre::eyre!(
             "No hardcoded Kubo checksum for version {KUBO_VERSION} target {os}-{arch}"
         )),
