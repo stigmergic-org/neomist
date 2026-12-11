@@ -39,7 +39,6 @@ use crate::web3;
 const PRIMARY_HTTPS_PORT: u16 = 443;
 const NEOMIST_UI_HOST: &str = "neomist.localhost";
 static UI_DIST: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/ui/dist");
-static IPFS_PROXY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static HELIOS_VERSION: OnceLock<String> = OnceLock::new();
 
 #[derive(Debug, serde::Serialize)]
@@ -246,7 +245,7 @@ async fn run_https_listener(
                                     StatusCode::BAD_GATEWAY,
                                     wants_html_error_page,
                                     "Gateway routing failed",
-                                    "NeoMist could not route this IPFS request to local Kubo gateway.",
+                                    "NeoMist could not route this request to the configured IPFS gateway.",
                                     Some("IPFS gateway routing error"),
                                     host_only,
                                     &request_path,
@@ -368,6 +367,21 @@ async fn save_config_handler(
 ) -> Response<Body> {
     if let Err(response) = require_neomist_ui_request(&headers) {
         return response;
+    }
+
+    match new_config.remote_ipfs_urls() {
+        Ok(Some((api, gateway))) => {
+            new_config.ipfs_api_url = Some(api);
+            new_config.ipfs_gateway_url = Some(gateway);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Json(SaveResponse {
+                success: false,
+                error: Some(err.to_string()),
+            })
+            .into_response();
+        }
     }
 
     let current_config = state.config.read().await.clone();
@@ -689,6 +703,7 @@ async fn proxy_ipfs_api(State(state): State<AppState>, request: Request<Body>) -
         "IPFS request failed",
         "IPFS response failed",
         None,
+        None,
     )
     .await
 }
@@ -708,11 +723,21 @@ async fn proxy_ipfs_gateway(
     let host_only = host_without_port(&host);
     let request_path = parts.uri.path().to_string();
 
-    let mut url = format!(
-        "http://{host_only}:{}{}",
-        state.ipfs_gateway_port,
-        request_path
-    );
+    let mut content_root = None;
+    let mut url = match state.ipfs_gateway_url.as_deref() {
+        Some(base) => {
+            let cid = host_only.strip_suffix(".ipfs.localhost").unwrap_or("");
+            let root = format!("{base}/ipfs/{cid}");
+            let url = format!("{root}{request_path}");
+            content_root = Some(root);
+            url
+        }
+        None => format!(
+            "http://{host_only}:{}{}",
+            state.ipfs_gateway_port,
+            request_path
+        ),
+    };
     if let Some(query) = parts.uri.query() {
         url.push('?');
         url.push_str(query);
@@ -728,8 +753,9 @@ async fn proxy_ipfs_gateway(
             host: host_only.to_string(),
             path: request_path,
             title: "Content load failed",
-            summary: "NeoMist could not load content from local Kubo gateway.",
+             summary: "NeoMist could not load content from the configured IPFS gateway.",
         }),
+        content_root,
     )
     .await;
 
@@ -747,6 +773,7 @@ async fn proxy_ipfs_request(
     request_error: &'static str,
     response_error: &'static str,
     error_page: Option<ProxySiteErrorContext>,
+    content_root: Option<String>,
 ) -> Response<Body> {
     let wants_html_error_page = error_page
         .as_ref()
@@ -762,7 +789,7 @@ async fn proxy_ipfs_request(
         }
     };
 
-    let proxy_client = match ipfs_proxy_client() {
+    let proxy_client = match crate::ipfs::ipfs_proxy_client() {
         Some(client) => client,
         None => {
             return build_proxy_error_response(
@@ -829,6 +856,15 @@ async fn proxy_ipfs_request(
         {
             return None;
         }
+        if status.is_redirection()
+            && name_str.eq_ignore_ascii_case("location")
+            && let Some(root) = content_root.as_deref()
+            && let Ok(location) = value.to_str()
+            && let Some(rewritten) =
+                crate::ipfs::rewrite_gateway_location(upstream.url(), root, location)
+        {
+            return Some((name.clone(), rewritten));
+        }
         Some((name.clone(), value.clone()))
     })
         .collect::<Vec<_>>();
@@ -877,7 +913,7 @@ fn ipfs_gateway_error_copy(status: StatusCode) -> (&'static str, &'static str) {
     if status == StatusCode::NOT_FOUND {
         (
             "Page not found",
-            "Requested IPFS path was not found in content served through local Kubo gateway.",
+            "The requested IPFS path was not found on the configured gateway.",
         )
     } else if status.is_server_error() {
         (
@@ -887,7 +923,7 @@ fn ipfs_gateway_error_copy(status: StatusCode) -> (&'static str, &'static str) {
     } else {
         (
             "Content load failed",
-            "Requested IPFS content could not be loaded from local Kubo gateway.",
+            "The requested IPFS content could not be loaded from the configured gateway.",
         )
     }
 }
@@ -937,19 +973,6 @@ fn is_ipfs_gateway_host(host: &str) -> bool {
         return false;
     };
     !prefix.is_empty() && !prefix.contains('.')
-}
-
-fn ipfs_proxy_client() -> Option<&'static reqwest::Client> {
-    if let Some(client) = IPFS_PROXY_CLIENT.get() {
-        return Some(client);
-    }
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    let _ = IPFS_PROXY_CLIENT.set(client);
-    IPFS_PROXY_CLIENT.get()
 }
 
 async fn proxy_rpc(

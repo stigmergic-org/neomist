@@ -2856,6 +2856,8 @@ function SettingsPage() {
   const [showTrayGasPrice, setShowTrayGasPrice] = useState(true);
   const [heliosEnabled, setHeliosEnabled] = useState(true);
   const [startOnLogin, setStartOnLogin] = useState(false);
+  const [ipfsApiUrl, setIpfsApiUrl] = useState('');
+  const [ipfsGatewayUrl, setIpfsGatewayUrl] = useState('');
   const [loading, setLoading] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [initialConfig, setInitialConfig] = useState(null);
@@ -2886,6 +2888,8 @@ function SettingsPage() {
         const trayGasPrice = typeof data.show_tray_gas_price === 'boolean' ? data.show_tray_gas_price : true;
         const helios = typeof data.helios_enabled === 'boolean' ? data.helios_enabled : true;
         const startOnLoginEnabled = typeof data.start_on_login === 'boolean' ? data.start_on_login : false;
+        const ipfsApi = typeof data.ipfs_api_url === 'string' ? data.ipfs_api_url : '';
+        const ipfsGateway = typeof data.ipfs_gateway_url === 'string' ? data.ipfs_gateway_url : '';
 
         setConsensusRpcs(cons);
         setExecutionRpcs(execs);
@@ -2893,7 +2897,9 @@ function SettingsPage() {
         setShowTrayGasPrice(trayGasPrice);
         setHeliosEnabled(helios);
         setStartOnLogin(startOnLoginEnabled);
-        setInitialConfig(JSON.stringify({ cons, execs, interval, trayGasPrice, helios, startOnLogin: startOnLoginEnabled }));
+        setIpfsApiUrl(ipfsApi);
+        setIpfsGatewayUrl(ipfsGateway);
+        setInitialConfig(JSON.stringify({ cons, execs, interval, trayGasPrice, helios, startOnLogin: startOnLoginEnabled, ipfsApi, ipfsGateway }));
         setStatus({ type: '', message: '' });
       } catch {
         if (!mounted) {
@@ -2965,6 +2971,8 @@ function SettingsPage() {
       trayGasPrice: showTrayGasPrice,
       helios: heliosEnabled,
       startOnLogin,
+      ipfsApi: ipfsApiUrl,
+      ipfsGateway: ipfsGatewayUrl,
     });
 
     if (currentConfigStr === initialConfig) {
@@ -2974,6 +2982,8 @@ function SettingsPage() {
     const timer = setTimeout(async () => {
       const cleanExecRpcs = executionRpcs.map(r => r.trim()).filter(Boolean);
       const cleanConsensusRpcs = consensusRpcs.map(r => r.trim()).filter(Boolean);
+      const cleanIpfsApi = ipfsApiUrl.trim();
+      const cleanIpfsGateway = ipfsGatewayUrl.trim();
       
       if (cleanExecRpcs.length === 0 || (heliosEnabled && cleanConsensusRpcs.length === 0)) {
         setStatus({
@@ -2982,6 +2992,11 @@ function SettingsPage() {
             ? 'At least one Consensus and Execution RPC is required when Helios is enabled.'
             : 'At least one Execution RPC is required.',
         });
+        return;
+      }
+
+      if (Boolean(cleanIpfsApi) !== Boolean(cleanIpfsGateway)) {
+        setStatus({ type: 'error', message: 'Enter both IPFS URLs or leave both blank.' });
         return;
       }
 
@@ -2998,6 +3013,8 @@ function SettingsPage() {
             show_tray_gas_price: showTrayGasPrice,
             helios_enabled: heliosEnabled,
             start_on_login: startOnLogin,
+            ipfs_api_url: cleanIpfsApi || null,
+            ipfs_gateway_url: cleanIpfsGateway || null,
           }),
         });
 
@@ -3025,7 +3042,7 @@ function SettingsPage() {
     }, 600);
 
     return () => clearTimeout(timer);
-  }, [consensusRpcs, executionRpcs, followingInterval, heliosEnabled, isInitialLoad, showTrayGasPrice, startOnLogin]);
+  }, [consensusRpcs, executionRpcs, followingInterval, heliosEnabled, isInitialLoad, showTrayGasPrice, startOnLogin, ipfsApiUrl, ipfsGatewayUrl]);
 
   const moveRpcUp = (index, list, setList) => {
     if (index === 0) return;
@@ -3131,8 +3148,8 @@ function SettingsPage() {
                     <label className="block text-sm font-medium">Local RPC</label>
                     <p className="mt-2 max-w-2xl text-sm text-base-content/55">
                       {heliosEnabled
-                        ? 'NeoMist exposes a local JSON-RPC endpoint backed by Helios. Requests stay on this machine and use your configured consensus and execution fallbacks.'
-                        : 'NeoMist exposes a local JSON-RPC endpoint that forwards directly to your first configured execution RPC while Helios is disabled.'}
+                        ? 'NeoMist exposes a local JSON-RPC endpoint backed by Helios, which uses your configured consensus and execution endpoints.'
+                        : 'NeoMist sends requests to your first execution RPC and can try fallbacks for read requests.'}
                     </p>
                   </div>
 
@@ -3166,7 +3183,7 @@ function SettingsPage() {
                 <div>
                   <p className="text-sm font-medium">Enable Helios</p>
                   <p className="mt-1 text-xs text-base-content/50">
-                    Disable if you want NeoMist to forward directly to your first execution RPC. Requires app restart to take effect.
+                    With Helios off, NeoMist trusts answers from your configured execution RPCs, including fallbacks, without independently verifying them. Requires app restart to take effect.
                   </p>
                 </div>
                 <input
@@ -3300,6 +3317,59 @@ function SettingsPage() {
                   + Add fallback endpoint
                 </button>
               </div>
+            </div>
+          </div>
+
+          <div className={classNames(SUBTLE_PANEL_CLASS, 'p-5')}>
+            <div>
+              <label className="block text-sm font-medium">IPFS Node</label>
+              <p className="mt-2 max-w-2xl text-sm text-base-content/55">
+                Point NeoMist at an external IPFS node (e.g. your home Kubo over Tailscale)
+                instead of spinning up a local one. Requires app restart to take effect.
+              </p>
+            </div>
+
+            <div className="mt-4 grid gap-4">
+              <div>
+                <label className="mb-2 block text-sm font-medium">IPFS API URL</label>
+                <p className="mb-2 text-xs text-base-content/50">
+                  Base URL of the node's RPC API (port 5001 by default). Example: <code className="font-mono">http://100.77.17.120:5050</code>
+                </p>
+                <input
+                  className={classNames(INPUT_CLASS, 'font-mono text-sm')}
+                  value={ipfsApiUrl}
+                  onChange={(event) => setIpfsApiUrl(event.target.value)}
+                  placeholder="http://100.x.x.x:5001"
+                  type="url"
+                  autoComplete="off"
+                  spellCheck="false"
+                />
+              </div>
+
+              <div>
+                <label className="mb-2 block text-sm font-medium">IPFS Gateway URL</label>
+                <p className="mb-2 text-xs text-base-content/50">
+                  Base URL of the node's content gateway (port 8080/8999). Used to serve site content. Example: <code className="font-mono">http://100.77.17.120:8999</code>
+                </p>
+                <input
+                  className={classNames(INPUT_CLASS, 'font-mono text-sm')}
+                  value={ipfsGatewayUrl}
+                  onChange={(event) => setIpfsGatewayUrl(event.target.value)}
+                  placeholder="http://100.x.x.x:8999"
+                  type="url"
+                  autoComplete="off"
+                  spellCheck="false"
+                />
+              </div>
+
+              <p className="text-xs text-base-content/60">
+                Enter both URLs to skip local Kubo, or leave both empty to use local Kubo.
+              </p>
+              <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-sm">
+                Use an IPFS node and gateway you control over HTTPS or a protected private network.
+                The gateway can see which content you request, and NeoMist does not independently
+                verify that the pages it serves match the requested IPFS content.
+              </p>
             </div>
           </div>
 

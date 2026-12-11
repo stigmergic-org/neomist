@@ -110,10 +110,30 @@ impl ResolvedContenthash {
         }
     }
 
-    pub fn gateway_url(&self, gateway_port: u16, path: &str) -> String {
+    pub fn gateway_url(
+        &self,
+        gateway_port: u16,
+        remote_gateway_url: Option<&str>,
+        path: &str,
+    ) -> String {
+        if let Some(base) = remote_gateway_url {
+            return format!(
+                "{}{}{path}",
+                base.trim_end_matches('/'),
+                self.gateway_path_prefix()
+            );
+        }
         match self {
             Self::Ipfs(cid) => format!("http://{cid}.ipfs.localhost:{gateway_port}{path}"),
             Self::Ipns(name) => format!("http://127.0.0.1:{gateway_port}/ipns/{name}{path}"),
+        }
+    }
+
+    /// Path-gateway prefix (`/ipfs/<cid>` or `/ipns/<name>`) used with a remote gateway.
+    pub fn gateway_path_prefix(&self) -> String {
+        match self {
+            Self::Ipfs(cid) => format!("/ipfs/{cid}"),
+            Self::Ipns(name) => format!("/ipns/{name}"),
         }
     }
 
@@ -298,7 +318,13 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
         warn!("Snapshot access update failed for {ens_name}: {err}");
     }
 
-    let mut url = contenthash.gateway_url(state.ipfs_gateway_port, path);
+    let remote_gateway_url = state.ipfs_gateway_url.as_deref();
+    let mut url = contenthash.gateway_url(state.ipfs_gateway_port, remote_gateway_url, path);
+    // A remote path gateway redirects to `/ipfs/<cid>/dir/`; strip that prefix so the
+    // browser stays on the `.eth` origin.
+    let content_root = remote_gateway_url.map(|base| {
+        format!("{}{}", base.trim_end_matches('/'), contenthash.gateway_path_prefix())
+    });
     if let Some(query) = query {
         url.push('?');
         url.push_str(query);
@@ -314,7 +340,18 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
         }
     };
 
-    let mut req_builder = state.http_client.request(parts.method.clone(), url);
+    let client = if remote_gateway_url.is_some() {
+        let Some(client) = crate::ipfs::ipfs_proxy_client() else {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("IPFS proxy client unavailable"))
+                .unwrap();
+        };
+        client
+    } else {
+        &state.http_client
+    };
+    let mut req_builder = client.request(parts.method.clone(), url);
 
     for (name, value) in parts.headers.iter() {
         let name_str = name.as_str();
@@ -341,7 +378,7 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
                 StatusCode::BAD_GATEWAY,
                 wants_html_error_page,
                 "Content load failed",
-                "NeoMist resolved this domain but could not load content from local Kubo gateway.",
+                "NeoMist resolved this domain but could not load content from the configured IPFS gateway.",
                 Some(&detail),
                 ens_name,
                 path,
@@ -370,6 +407,15 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
             || name_str.eq_ignore_ascii_case("upgrade")
         {
             return None;
+        }
+        if status.is_redirection()
+            && name_str.eq_ignore_ascii_case("location")
+            && let Some(root) = content_root.as_deref()
+            && let Ok(location) = value.to_str()
+            && let Some(rewritten) =
+                crate::ipfs::rewrite_gateway_location(upstream.url(), root, location)
+        {
+            return Some((name.clone(), rewritten));
         }
         Some((name.clone(), value.clone()))
     })
@@ -404,7 +450,7 @@ pub async fn proxy_request(state: &AppState, request: Request<Body>) -> Response
                 StatusCode::BAD_GATEWAY,
                 wants_html_error_page,
                 "Content load failed",
-                "NeoMist resolved this domain but could not read response from local Kubo gateway.",
+                "NeoMist resolved this domain but could not read the response from the configured IPFS gateway.",
                 Some(&detail),
                 ens_name,
                 path,
@@ -766,17 +812,17 @@ fn ens_gateway_error_copy(status: StatusCode) -> (&'static str, &'static str) {
     if status == StatusCode::NOT_FOUND {
         (
             "Page not found",
-            "Domain resolved, but requested path was not found in site content served through local Kubo gateway.",
+            "Domain resolved, but the requested path was not found on the configured IPFS gateway.",
         )
     } else if status.is_server_error() {
         (
             "Kubo gateway error",
-            "NeoMist resolved this domain, but local Kubo gateway failed before site content could load.",
+            "NeoMist resolved this domain, but the configured IPFS gateway failed before the site could load.",
         )
     } else {
         (
             "Content load failed",
-            "NeoMist resolved this domain, but local Kubo gateway returned an error before site could load.",
+            "NeoMist resolved this domain, but the configured IPFS gateway returned an error.",
         )
     }
 }
@@ -1501,7 +1547,42 @@ mod tests {
         with_lookup_retries_using_delays,
     };
     use alloy::primitives::Bytes as AlloyBytes;
-    use cid::{Cid, multihash::{Code, MultihashDigest}};
+    use alloy::sol_types::SolError;
+    use cid::{Cid, multihash::Multihash};
+    use sha2::{Digest, Sha256};
+
+    fn test_cid(codec: u64, content: &[u8]) -> Cid {
+        let hash = Multihash::wrap(0x12, &Sha256::digest(content)).unwrap();
+        Cid::new_v1(codec, hash)
+    }
+
+    #[test]
+    fn gateway_url_uses_local_subdomain_gateway_by_default() {
+        let ipfs = ResolvedContenthash::Ipfs("bafyroot".to_string());
+        let ipns = ResolvedContenthash::Ipns("example.eth".to_string());
+        assert_eq!(
+            ipfs.gateway_url(8080, None, "/index.html"),
+            "http://bafyroot.ipfs.localhost:8080/index.html"
+        );
+        assert_eq!(
+            ipns.gateway_url(8080, None, "/"),
+            "http://127.0.0.1:8080/ipns/example.eth/"
+        );
+    }
+
+    #[test]
+    fn gateway_url_uses_remote_path_gateway_when_configured() {
+        let ipfs = ResolvedContenthash::Ipfs("bafyroot".to_string());
+        let ipns = ResolvedContenthash::Ipns("example.eth".to_string());
+        assert_eq!(
+            ipfs.gateway_url(8080, Some("https://ipfs.example.dev/"), "/index.html"),
+            "https://ipfs.example.dev/ipfs/bafyroot/index.html"
+        );
+        assert_eq!(
+            ipns.gateway_url(8080, Some("https://ipfs.example.dev"), "/"),
+            "https://ipfs.example.dev/ipns/example.eth/"
+        );
+    }
 
     #[test]
     fn detects_offline_lookup_failures() {
@@ -1606,7 +1687,7 @@ mod tests {
             &[0, 0],
             || {
                 attempts += 1;
-                async move { Err(eyre::eyre!("execution reverted")) }
+                async move { Err::<(), _>(eyre::eyre!("execution reverted")) }
             },
         )
         .await
@@ -1626,7 +1707,7 @@ mod tests {
             || {
                 attempts += 1;
                 async move {
-                    Err(eyre::eyre!(
+                    Err::<(), _>(eyre::eyre!(
                         "server returned an error response: error code 1: out of sync: 1774266794 seconds behind"
                     ))
                 }
@@ -1686,7 +1767,7 @@ mod tests {
 
     #[test]
     fn decodes_ipfs_contenthash() {
-        let cid = Cid::new_v1(0x70, Code::Sha2_256.digest(b"neomist-ipfs"));
+        let cid = test_cid(0x70, b"neomist-ipfs");
         let bytes = encode_contenthash(IPFS_CODEC, &cid);
 
         assert_eq!(
@@ -1697,7 +1778,7 @@ mod tests {
 
     #[test]
     fn decodes_ipns_contenthash() {
-        let cid = Cid::new_v1(0x72, Code::Sha2_256.digest(b"neomist-ipns"));
+        let cid = test_cid(0x72, b"neomist-ipns");
         let bytes = encode_contenthash(IPNS_CODEC, &cid);
 
         assert_eq!(
@@ -1708,7 +1789,7 @@ mod tests {
 
     #[test]
     fn reports_unsupported_contenthash_codec() {
-        let cid = Cid::new_v1(0x70, Code::Sha2_256.digest(b"neomist-swarm"));
+        let cid = test_cid(0x70, b"neomist-swarm");
         let bytes = encode_contenthash(0xe4, &cid);
 
         assert_eq!(inspect_contenthash(&bytes), ContenthashRecord::UnsupportedCodec(0xe4));
