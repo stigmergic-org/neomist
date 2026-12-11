@@ -9,7 +9,7 @@ NeoMist is a local-first desktop app for browsing `.eth` and `.wei` sites withou
 ## What NeoMist Does
 
 - Opens `.eth` and `.wei` dapps from a local dashboard at `https://neomist.localhost`
-- Resolves onchain contenthash records locally and proxies them through IPFS
+- Resolves ENSv1 and ENSv2 contenthash records through the ENS Universal Resolver and proxies IPFS/IPNS content
 - Serves `neomist.localhost`, `ipfs.localhost`, and `*.ipfs.localhost` over locally trusted TLS
 - Caches site versions, shows how much content is stored locally, and can follow later updates
 - Exposes consensus checkpoints so users can compare what chain state they are seeing
@@ -31,6 +31,8 @@ NeoMist is a local-first desktop app for browsing `.eth` and `.wei` sites withou
 - `https://ipfs.localhost/webui` for the local IPFS WebUI
 - `https://<cid>.ipfs.localhost` for the local IPFS gateway
 - `https://<name>.eth` and `https://<name>.wei` once NeoMist installs local DNS integration
+
+See [manual ENSv1 and ENSv2 tests](docs/ens-manual-testing.md) for mainnet fixtures.
 
 ## Requirements
 

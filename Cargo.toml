@@ -10,11 +10,13 @@ alloy = { version = "2.1", features = ["contract", "ens", "providers", "reqwest"
 axum = { version = "0.7", features = ["tokio", "http1"] }
 cid = "0.11"
 directories = "6.0"
+ens-normalize = "0.1.1"
 eyre = "0.6"
 flate2 = "1.0"
 hex = "0.4"
 helios = { git = "https://github.com/a16z/helios", tag = "0.12.2" }
 hickory-proto = "0.24"
+idna = "1.1"
 image = "0.25"
 base64 = "0.22"
 include_dir = "0.7"
@@ -36,7 +38,7 @@ sha1 = "0.10"
 tar = "0.4"
 xattr = "1.6"
 tao = "0.34"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -408,6 +408,7 @@ fn init_services(
         helios_has_synced: Arc::new(AtomicBool::new(false)),
         helios_runtime: helios_runtime.clone(),
         ens_provider: Arc::new(ens_provider),
+        ccip_gateway_client: ens::build_ccip_gateway_client()?,
         http_client: http_client.clone(),
         managed_ipfs: kubo_manager.is_managed(),
         ipfs_gateway_port,

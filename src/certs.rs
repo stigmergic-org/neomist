@@ -3,6 +3,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,10 +15,11 @@ use rcgen::{
     ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
     PKCS_ECDSA_P256_SHA256, SanType,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer};
 use rustls_pemfile::{certs, pkcs8_private_keys};
 use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use tracing::warn;
 
 use crate::constants::CA_CERT_PREFIX;
@@ -72,6 +74,7 @@ pub struct CertManager {
     intermediate_wei_cert: PathBuf,
     server_key_path: PathBuf,
     ethereum_cert_path: PathBuf,
+    site_cert_lock: Mutex<()>,
 }
 
 impl CertManager {
@@ -86,6 +89,7 @@ impl CertManager {
             intermediate_wei_cert: cert_dir.join("intermediate-wei-cert.pem"),
             server_key_path: cert_dir.join("server-key.pem"),
             ethereum_cert_path: cert_dir.join("ethereum-cert.pem"),
+            site_cert_lock: Mutex::new(()),
             cert_dir,
         }
     }
@@ -188,58 +192,53 @@ impl CertManager {
             );
         }
 
-        if host.ends_with(".eth") {
-            let pattern = base_domain_pattern(&host, "eth")?;
-            return self.load_or_create_wildcard(&pattern, "eth");
-        }
-
-        if host.ends_with(".wei") {
-            let pattern = base_domain_pattern(&host, "wei")?;
-            return self.load_or_create_wildcard(&pattern, "wei");
-        }
-
-        Err(eyre::eyre!("Unsupported host for TLS: {host}"))
+        let tld = match host.rsplit_once('.') {
+            Some((_, tld @ ("eth" | "wei"))) => tld,
+            _ => return Err(eyre::eyre!("Unsupported host for TLS: {host}")),
+        };
+        DnsName::try_from(host.as_str()).wrap_err("Invalid DNS name for TLS")?;
+        self.load_or_create_site_cert(&host, tld)
     }
 
-    fn load_or_create_wildcard(
+    fn load_or_create_site_cert(
         &self,
-        pattern: &str,
+        host: &str,
         tld: &str,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-        let cert_path = self.cert_dir.join(format!(
-            "wildcard-{}-cert.pem",
-            pattern.replace('.', "-").replace('*', "wildcard")
-        ));
+        let base = base_domain_pattern(host, tld)?;
+        let (subject, wildcard, filename) = if host.matches('.').count() > 2 {
+            // A wildcard covers one label only. Issue an exact-host SAN for
+            // deeper names, with a fixed-length, unambiguous cache filename.
+            let key = hex::encode(Sha256::digest(host.as_bytes()));
+            (host, None, format!("site-{key}-cert.pem"))
+        } else {
+            let filename = format!("wildcard-{}-cert.pem", base.replace('.', "-"));
+            (base.as_str(), Some(format!("*.{base}")), filename)
+        };
+        let cert_path = self.cert_dir.join(filename);
+        let (intermediate_key, intermediate_cert) = if tld == "eth" {
+            (&self.intermediate_eth_key, &self.intermediate_eth_cert)
+        } else {
+            (&self.intermediate_wei_key, &self.intermediate_wei_cert)
+        };
 
+        // Concurrent TLS handshakes must not read a leaf while it is being written.
+        let _guard = self
+            .site_cert_lock
+            .lock()
+            .map_err(|_| eyre::eyre!("Site certificate lock poisoned"))?;
         if !cert_path.exists() {
-            let (intermediate_key, intermediate_cert) = if tld == "eth" {
-                (&self.intermediate_eth_key, &self.intermediate_eth_cert)
-            } else {
-                (&self.intermediate_wei_key, &self.intermediate_wei_cert)
-            };
-            let wildcard = format!("*.{pattern}");
             create_leaf_cert(
                 intermediate_key,
                 intermediate_cert,
                 &self.server_key_path,
                 &cert_path,
-                pattern,
-                vec![pattern, &wildcard],
+                subject,
+                std::iter::once(subject).chain(wildcard.as_deref()).collect(),
             )?;
         }
 
-        let chain = if tld == "eth" {
-            vec![
-                self.intermediate_eth_cert.clone(),
-                self.root_cert_path.clone(),
-            ]
-        } else {
-            vec![
-                self.intermediate_wei_cert.clone(),
-                self.root_cert_path.clone(),
-            ]
-        };
-
+        let chain = [intermediate_cert.clone(), self.root_cert_path.clone()];
         load_leaf_chain_with_chain(&cert_path, &chain, &self.server_key_path)
     }
 
@@ -275,7 +274,9 @@ impl CertManager {
                 continue;
             };
 
-            if file_name.starts_with("wildcard-") && file_name.ends_with("-cert.pem") {
+            if (file_name.starts_with("wildcard-") || file_name.starts_with("site-"))
+                && file_name.ends_with("-cert.pem")
+            {
                 best_effort_set_existing_path_mode(&path, CERT_FILE_MODE)?;
             }
         }
@@ -978,11 +979,70 @@ fn cert_fingerprint_sha1(cert_path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCH_CA_CERT_DIR, DEBIAN_CA_CERT_DIR, FIREFOX_POLICY_DEVICE_NAME,
+        ARCH_CA_CERT_DIR, CertManager, DEBIAN_CA_CERT_DIR, FIREFOX_POLICY_DEVICE_NAME,
+        fresh_serial_number,
         is_neomist_firefox_certificate_policy_entry, linux_ca_store_for_executable_check,
         linux_firefox_policy_has_neomist_cert, render_linux_firefox_policy_with_neomist,
         render_linux_firefox_policy_without_neomist,
     };
+    use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+    use rustls::pki_types::{ServerName, UnixTime};
+    use std::sync::Arc;
+
+    #[test]
+    fn verifies_nested_site_certificates_with_the_existing_root() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "neomist-site-certs-{}-{}",
+            std::process::id(),
+            fresh_serial_number(&["nested-site-certs"])
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let temp = TempDir(path);
+        let manager = CertManager::new(&temp.0);
+        manager.ensure_certs().unwrap();
+
+        let (base, _) = manager.get_chain_for_host("integration-tests.eth").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(base.last().unwrap().clone()).unwrap();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
+        let verify = |chain: &[rustls::pki_types::CertificateDer<'static>], host| {
+            verifier.verify_server_cert(
+                &chain[0],
+                &chain[1..chain.len() - 1],
+                &ServerName::try_from(host).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+        };
+
+        verify(&base, "ur.integration-tests.eth").unwrap();
+        assert!(verify(&base, "wild.ur.integration-tests.eth").is_err());
+        for host in [
+            "wild.ur.integration-tests.eth",
+            "deeper.wild.ur.integration-tests.eth",
+            "foo.bar.example.wei",
+        ] {
+            let (chain, _) = manager.get_chain_for_host(host).unwrap();
+            verify(&chain, host).unwrap();
+            assert_eq!(chain, manager.get_chain_for_host(host).unwrap().0);
+        }
+        let (chain, _) = manager.get_chain_for_host("wild.ur.integration-tests.eth").unwrap();
+        assert!(verify(&chain, "other.ur.integration-tests.eth").is_err());
+        assert!(manager.get_chain_for_host("example.org").is_err());
+        assert!(manager.get_chain_for_host("*.ur.integration-tests.eth").is_err());
+    }
 
     #[test]
     fn firefox_policy_install_preserves_existing_entries_and_replaces_neomist_cert() {

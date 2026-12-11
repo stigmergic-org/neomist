@@ -1,5 +1,7 @@
+mod ccip_gateway;
+
 use alloy::contract::Error as ContractError;
-use alloy::ens::{ENS_ADDRESS, namehash};
+use alloy::ens::namehash;
 use alloy::primitives::{Address, B256, Bytes as AlloyBytes, address, keccak256};
 use alloy::providers::{DynProvider, Provider};
 use alloy::rpc::types::TransactionRequest;
@@ -20,23 +22,20 @@ use crate::constants::MFS_CACHE_DIR;
 use crate::site_error;
 use crate::state::AppState;
 
+pub(crate) use ccip_gateway::build_ccip_gateway_client;
+
 sol! {
-    #[sol(rpc)]
-    contract EnsRegistry {
-        function resolver(bytes32 node) view returns (address);
+    interface UniversalResolver {
+        function resolve(bytes name, bytes data) view returns (bytes result, address resolver);
     }
 
-    #[sol(rpc)]
     interface EnsResolver {
         function addr(bytes32 node) view returns (address);
         function contenthash(bytes32 node) view returns (bytes);
     }
 
-    #[sol(rpc)]
-    interface EnsExtendedResolver {
-        function supportsInterface(bytes4 interfaceId) view returns (bool);
-        function resolve(bytes name, bytes data) view returns (bytes);
-    }
+    error ResolverNotFound(bytes name);
+    error UnsupportedResolverProfile(bytes4 selector);
 
     #[sol(rpc)]
     contract WeiNameService {
@@ -62,6 +61,8 @@ sol! {
 const WEI_NODE: B256 =
     alloy::primitives::b256!("0xa82820059d5df798546bcc2985157a77c3eef25eba9ba01899927333efacbd6f");
 const WEI_REGISTRY: Address = address!("0x0000000000696760E15f265e828DB644A0c242EB");
+// Canonical ENS DAO proxy, not a particular Universal Resolver implementation.
+const UNIVERSAL_RESOLVER_ADDRESS: Address = address!("0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe");
 const OFFLINE_LOOKUP_PATTERNS: &[&str] = &[
     "dns error",
     "error sending request",
@@ -82,7 +83,6 @@ const HELIOS_MAX_RETRYABLE_SYNC_LAG_SECS: u64 = 300;
 const HELIOS_RESTART_SYNC_LAG_SECS: u64 = 3600;
 const HELIOS_RESTART_WAIT_TIMEOUT_SECS: u64 = 15;
 const LOOKUP_RETRY_DELAYS_MS: &[u64] = &[300, 1000];
-const ENSIP10_INTERFACE_ID: [u8; 4] = 0x9061b923_u32.to_be_bytes();
 const MAX_CCIP_REDIRECTS: usize = 4;
 
 const IPFS_CODEC: u64 = 0xe3;
@@ -191,7 +191,7 @@ struct GatewayRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Ensip10Resolution<T> {
+struct EnsRecord<T> {
     value: T,
     resolution: ContenthashResolution,
 }
@@ -1119,133 +1119,109 @@ pub async fn resolve_address(state: &AppState, host: &str) -> Result<Option<Addr
     result
 }
 
-async fn resolve_ens_contenthash_record_once(state: &AppState, ens_name: &str) -> Result<ContenthashLookup> {
-    let node: B256 = namehash(ens_name);
-    let provider = state.ens_provider.as_ref();
-    let registry = EnsRegistry::new(ENS_ADDRESS, provider);
-    let resolver_addr: Address = registry
-        .resolver(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS resolver address")?;
-
-    if resolver_addr == Address::ZERO {
-        return Ok(ContenthashLookup {
+async fn resolve_ens_contenthash_record_once(
+    state: &AppState,
+    ens_name: &str,
+) -> Result<ContenthashLookup> {
+    let resolved = resolve_ens_record(
+        &state.ens_provider,
+        &state.ccip_gateway_client,
+        ens_name,
+        |node| EnsResolver::contenthashCall { node },
+    )
+    .await
+    .wrap_err("Failed to resolve ENS contenthash via Universal Resolver")?;
+    Ok(match resolved {
+        Some(EnsRecord { value, resolution }) => ContenthashLookup {
+            record: inspect_contenthash(&value),
+            resolution,
+        },
+        None => ContenthashLookup {
             record: ContenthashRecord::Missing,
             resolution: ContenthashResolution::Onchain,
-        });
-    }
-
-    if resolver_supports_ensip10(provider, resolver_addr)
-        .await
-        .wrap_err("Failed to determine ENSIP-10 support for ENS resolver")?
-    {
-        let resolved = resolve_ensip10_call(
-            state,
-            resolver_addr,
-            ens_name,
-            EnsResolver::contenthashCall { node },
-        )
-        .await
-        .wrap_err("Failed to resolve ENS contenthash via ENSIP-10")?;
-
-        return Ok(ContenthashLookup {
-            record: inspect_contenthash(&resolved.value),
-            resolution: resolved.resolution,
-        });
-    }
-
-    let resolver = EnsResolver::new(resolver_addr, provider);
-    let contenthash = resolver
-        .contenthash(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS contenthash")?;
-
-    Ok(ContenthashLookup {
-        record: inspect_contenthash(&contenthash),
-        resolution: ContenthashResolution::Onchain,
+        },
     })
 }
 
 async fn resolve_ens_address_once(state: &AppState, ens_name: &str) -> Result<Option<Address>> {
-    let node: B256 = namehash(ens_name);
-    let provider = state.ens_provider.as_ref();
-    let registry = EnsRegistry::new(ENS_ADDRESS, provider);
-    let resolver_addr: Address = registry
-        .resolver(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS resolver address")?;
-
-    if resolver_addr == Address::ZERO {
-        return Ok(None);
-    }
-
-    if resolver_supports_ensip10(provider, resolver_addr)
-        .await
-        .wrap_err("Failed to determine ENSIP-10 support for ENS resolver")?
-    {
-        let resolved = resolve_ensip10_call(
-            state,
-            resolver_addr,
-            ens_name,
-            EnsResolver::addrCall { node },
-        )
-        .await
-        .wrap_err("Failed to resolve ENS address via ENSIP-10")?;
-
-        return Ok((resolved.value != Address::ZERO).then_some(resolved.value));
-    }
-
-    let resolver = EnsResolver::new(resolver_addr, provider);
-    let address = resolver
-        .addr(node)
-        .call()
-        .await
-        .wrap_err("Failed to resolve ENS address")?;
-
-    Ok((address != Address::ZERO).then_some(address))
-}
-
-async fn resolver_supports_ensip10(provider: &DynProvider, resolver_addr: Address) -> Result<bool> {
-    match EnsExtendedResolver::new(resolver_addr, provider)
-        .supportsInterface(ENSIP10_INTERFACE_ID.into())
-        .call()
-        .await
-    {
-        Ok(supported) => Ok(supported),
-        Err(ContractError::ZeroData(_, _)) => Ok(false),
-        Err(err) => Err(err).wrap_err("ENSIP-10 support probe failed"),
-    }
-}
-
-async fn resolve_ensip10_call<T>(
-    state: &AppState,
-    resolver_addr: Address,
-    ens_name: &str,
-    inner_call: T,
-) -> Result<Ensip10Resolution<T::Return>>
-where
-    T: SolCall,
-{
-    let dns_name = dns_encode_name(ens_name)?;
-    let resolve_call = EnsExtendedResolver::resolveCall {
-        name: dns_name,
-        data: AlloyBytes::from(inner_call.abi_encode()),
-    };
-    let outcome = call_with_offchain_lookup(
-        state,
-        resolver_addr,
-        AlloyBytes::from(resolve_call.abi_encode()),
+    let resolved = resolve_ens_record(
+        &state.ens_provider,
+        &state.ccip_gateway_client,
+        ens_name,
+        |node| EnsResolver::addrCall { node },
     )
-    .await?;
-    let encoded_value = EnsExtendedResolver::resolveCall::abi_decode_returns(outcome.data.as_ref())
-        .wrap_err("Failed to decode ENSIP-10 resolve() response")?;
-    let value = T::abi_decode_returns(encoded_value.as_ref())
-        .wrap_err("Failed to decode ENSIP-10 inner response")?;
+    .await
+    .wrap_err("Failed to resolve ENS address via Universal Resolver")?;
+    Ok(resolved
+        .map(|record| record.value)
+        .filter(|address| !address.is_zero()))
+}
 
-    Ok(Ensip10Resolution {
+async fn resolve_ens_record<T: SolCall>(
+    provider: &DynProvider,
+    gateway: &reqwest::Client,
+    ens_name: &str,
+    inner_call: impl FnOnce(B256) -> T,
+) -> Result<Option<EnsRecord<T::Return>>> {
+    let resolve_call = build_ens_resolve_call(ens_name, inner_call)?;
+    let outcome =
+        call_with_offchain_lookup(provider, gateway, resolve_call.abi_encode().into()).await;
+    match outcome {
+        Ok(outcome) => decode_ens_record::<T>(outcome).map(Some),
+        Err(err)
+            if err
+                .downcast_ref::<ContractError>()
+                .is_some_and(|err| is_missing_ens_record(err, &resolve_call.name, T::SELECTOR)) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn build_ens_resolve_call<T: SolCall>(
+    ens_name: &str,
+    inner_call: impl FnOnce(B256) -> T,
+) -> Result<UniversalResolver::resolveCall> {
+    // HTTPS hosts can arrive as Punycode. Decode A-labels first without applying
+    // IDNA mappings to the ENS name itself, which uses ENSIP-15.
+    let ens_name = ens_name.strip_suffix('.').unwrap_or(ens_name);
+    let mut decoded = Vec::new();
+    for label in ens_name.split('.') {
+        if let Some(alabel) = label.strip_prefix("xn--") {
+            let label = idna::punycode::decode_to_string(alabel)
+                .filter(|label| !label.is_ascii() && !label.contains('.'))
+                .ok_or_else(|| eyre::eyre!("Invalid Punycode label in ENS name"))?;
+            decoded.push(std::borrow::Cow::Owned(label));
+        } else {
+            decoded.push(std::borrow::Cow::Borrowed(label));
+        }
+    }
+    let name = ens_normalize::ens_normalize(&decoded.join(".")).wrap_err("Invalid ENS name")?;
+    eyre::ensure!(!name.is_empty(), "ENS name cannot be empty");
+
+    // Match Alloy's namehash handling of the emoji presentation selector.
+    let name = name.replace('\u{fe0f}', "");
+    let mut dns_name = Vec::with_capacity(name.len() + 2);
+    for label in name.split('.') {
+        eyre::ensure!(!label.is_empty(), "ENS name contains an empty label");
+        dns_name.push(u8::try_from(label.len()).wrap_err("ENS label exceeds 255 bytes")?);
+        dns_name.extend_from_slice(label.as_bytes());
+    }
+    dns_name.push(0);
+    Ok(UniversalResolver::resolveCall {
+        name: dns_name.into(),
+        data: inner_call(namehash(&name)).abi_encode().into(),
+    })
+}
+
+fn decode_ens_record<T: SolCall>(outcome: ResolverCallOutcome) -> Result<EnsRecord<T::Return>> {
+    let resolved = UniversalResolver::resolveCall::abi_decode_returns_validate(&outcome.data)
+        .wrap_err("Failed to decode Universal Resolver response")?;
+    let value = T::abi_decode_returns_validate(&resolved.result)
+        .wrap_err("Failed to decode ENS record from Universal Resolver")?;
+
+    Ok(EnsRecord {
         value,
         resolution: if outcome.used_ccip_read {
             ContenthashResolution::CcipRead
@@ -1255,22 +1231,25 @@ where
     })
 }
 
+fn is_missing_ens_record(err: &ContractError, name: &AlloyBytes, selector: [u8; 4]) -> bool {
+    decode_resolver_error::<ResolverNotFound>(err).is_some_and(|err| err.name == *name)
+        || decode_resolver_error::<UnsupportedResolverProfile>(err)
+            .is_some_and(|err| err.selector == selector)
+}
+
 async fn call_with_offchain_lookup(
-    state: &AppState,
-    target: Address,
+    provider: &DynProvider,
+    gateway: &reqwest::Client,
     call_data: AlloyBytes,
 ) -> Result<ResolverCallOutcome> {
-    let mut current_target = target;
     let mut current_call_data = call_data;
-    let mut used_ccip_read = false;
 
     for redirect in 0..=MAX_CCIP_REDIRECTS {
         let tx = TransactionRequest::default()
-            .to(current_target)
+            .to(UNIVERSAL_RESOLVER_ADDRESS)
             .input(current_call_data.clone().into());
 
-        match state
-            .ens_provider
+        match provider
             .call(tx)
             .latest()
             .await
@@ -1279,7 +1258,7 @@ async fn call_with_offchain_lookup(
             Ok(data) => {
                 return Ok(ResolverCallOutcome {
                     data,
-                    used_ccip_read,
+                    used_ccip_read: redirect != 0,
                 });
             }
             Err(err) => {
@@ -1287,19 +1266,18 @@ async fn call_with_offchain_lookup(
                     return Err(err).wrap_err("Resolver call failed");
                 };
 
+                validate_offchain_sender(request.sender, UNIVERSAL_RESOLVER_ADDRESS)?;
                 if redirect == MAX_CCIP_REDIRECTS {
                     return Err(eyre::eyre!(
                         "Resolver offchain lookup exceeded {MAX_CCIP_REDIRECTS} redirects"
                     ));
                 }
 
-                current_target = request.sender;
                 current_call_data = build_callback_call_data(
-                    fetch_offchain_lookup_response(state, &request).await?,
+                    fetch_offchain_lookup_response(gateway, &request).await?,
                     request.callback_selector,
                     &request.extra_data,
                 );
-                used_ccip_read = true;
             }
         }
     }
@@ -1307,10 +1285,16 @@ async fn call_with_offchain_lookup(
     unreachable!("CCIP-read loop must return on success or final error")
 }
 
+fn validate_offchain_sender(sender: Address, target: Address) -> Result<()> {
+    eyre::ensure!(
+        sender == target,
+        "CCIP-Read sender does not match the called contract"
+    );
+    Ok(())
+}
+
 fn decode_offchain_lookup(err: &ContractError) -> Option<GatewayRequest> {
-    let lookup = err
-        .as_decoded_error::<OffchainLookup>()
-        .or_else(|| decode_offchain_lookup_from_message(err))?;
+    let lookup = decode_resolver_error::<OffchainLookup>(err)?;
     Some(GatewayRequest {
         sender: lookup.sender,
         urls: lookup.urls,
@@ -1320,13 +1304,15 @@ fn decode_offchain_lookup(err: &ContractError) -> Option<GatewayRequest> {
     })
 }
 
-fn decode_offchain_lookup_from_message(err: &ContractError) -> Option<OffchainLookup> {
-    let message = match err {
-        ContractError::TransportError(transport) => transport.as_error_resp()?.message.as_ref(),
-        _ => return None,
-    };
-    let revert_data = extract_revert_data_from_message(message)?;
-    OffchainLookup::abi_decode(revert_data.as_ref()).ok()
+fn decode_resolver_error<E: SolError>(err: &ContractError) -> Option<E> {
+    err.as_decoded_error::<E>().or_else(|| {
+        let message = match err {
+            ContractError::TransportError(transport) => transport.as_error_resp()?.message.as_ref(),
+            _ => return None,
+        };
+        let revert_data = extract_revert_data_from_message(message)?;
+        E::abi_decode_validate(revert_data.as_ref()).ok()
+    })
 }
 
 fn extract_revert_data_from_message(message: &str) -> Option<AlloyBytes> {
@@ -1341,13 +1327,18 @@ fn extract_revert_data_from_message(message: &str) -> Option<AlloyBytes> {
 }
 
 async fn fetch_offchain_lookup_response(
-    state: &AppState,
+    client: &reqwest::Client,
     request: &GatewayRequest,
 ) -> Result<AlloyBytes> {
     let mut last_err: Option<Report> = None;
 
     for url in &request.urls {
-        match fetch_offchain_lookup_url(state, url, request).await {
+        // ENSIP-21 also advertises a local batching URL. This client uses the
+        // standard HTTPS gateway fallback rather than issuing the batch locally.
+        if url == "x-batch-gateway:true" {
+            continue;
+        }
+        match fetch_offchain_lookup_url(client, url, request).await {
             Ok(response) => return Ok(response),
             Err(err) => last_err = Some(err),
         }
@@ -1355,31 +1346,35 @@ async fn fetch_offchain_lookup_response(
 
     match last_err {
         Some(err) => Err(err).wrap_err("All CCIP-read gateway URLs failed"),
-        None => Err(eyre::eyre!("Offchain lookup returned no gateway URLs")),
+        None => Err(eyre::eyre!(
+            "Offchain lookup returned no HTTPS gateway URLs"
+        )),
     }
 }
 
 async fn fetch_offchain_lookup_url(
-    state: &AppState,
+    client: &reqwest::Client,
     url: &str,
     request: &GatewayRequest,
 ) -> Result<AlloyBytes> {
     let sender_hex = format!("{:#x}", request.sender);
     let data_hex = format!("0x{}", hex::encode(request.call_data.as_ref()));
 
-    let response = if url.contains("{sender}") || url.contains("{data}") {
-        let expanded = url
-            .replace("{sender}", &sender_hex)
-            .replace("{data}", &data_hex);
-        state
-            .http_client
-            .get(expanded)
+    // ERC-3668 uses GET only when the URL contains {data}.
+    let use_get = url.contains("{data}");
+    let expanded = url
+        .replace("{sender}", &sender_hex)
+        .replace("{data}", &data_hex);
+    let url = ccip_gateway::parse_gateway_url(&expanded)?;
+    let response = if use_get {
+        client
+            .get(url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .wrap_err("Failed to fetch CCIP-read gateway URL")?
     } else {
-        state
-            .http_client
+        client
             .post(url)
             .json(&serde_json::json!({
                 "sender": sender_hex,
@@ -1387,30 +1382,24 @@ async fn fetch_offchain_lookup_url(
             }))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .wrap_err("Failed to post CCIP-read gateway request")?
     };
 
     let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .wrap_err("Failed to read CCIP-read gateway response")?;
-
     if !status.is_success() {
-        let detail = String::from_utf8_lossy(&body);
-        return Err(eyre::eyre!(
-            "CCIP-read gateway returned status {}: {}",
-            status,
-            detail.trim()
-        ));
+        return Err(eyre::eyre!("CCIP-read gateway returned status {status}"));
     }
 
+    let body = ccip_gateway::read_gateway_body(response).await?;
     decode_gateway_response_body(&body)
 }
 
 fn decode_gateway_response_body(body: &[u8]) -> Result<AlloyBytes> {
     if body.is_empty() {
-        return Err(eyre::eyre!("CCIP-read gateway returned empty response body"));
+        return Err(eyre::eyre!(
+            "CCIP-read gateway returned empty response body"
+        ));
     }
 
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
@@ -1450,28 +1439,6 @@ fn build_callback_call_data(
     .abi_encode();
     data[..4].copy_from_slice(&callback_selector);
     AlloyBytes::from(data)
-}
-
-fn dns_encode_name(name: &str) -> Result<AlloyBytes> {
-    if name.is_empty() {
-        return Err(eyre::eyre!("ENS name cannot be empty"));
-    }
-
-    let mut encoded = Vec::with_capacity(name.len() + 2);
-    for label in name.split('.') {
-        if label.is_empty() {
-            return Err(eyre::eyre!("ENS name contains empty label"));
-        }
-        if label.len() > 63 {
-            return Err(eyre::eyre!("ENS label too long for DNS encoding"));
-        }
-
-        encoded.push(label.len() as u8);
-        encoded.extend_from_slice(label.as_bytes());
-    }
-    encoded.push(0);
-
-    Ok(AlloyBytes::from(encoded))
 }
 
 async fn resolve_wei_contenthash_record_once(
@@ -1539,15 +1506,8 @@ fn wei_namehash(name: &str) -> B256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ContenthashRecord, IPFS_CODEC, IPNS_CODEC, ResolvedContenthash, decode_contenthash,
-        OffchainLookup, decode_gateway_response_body, dns_encode_name, helios_sync_lag_seconds,
-        extract_revert_data_from_message, inspect_contenthash,
-        looks_like_offline_lookup_message, looks_like_retryable_lookup_message,
-        with_lookup_retries_using_delays,
-    };
-    use alloy::primitives::Bytes as AlloyBytes;
-    use alloy::sol_types::SolError;
+    use super::*;
+    use alloy::providers::{ProviderBuilder, mock::Asserter};
     use cid::{Cid, multihash::Multihash};
     use sha2::{Digest, Sha256};
 
@@ -1662,15 +1622,10 @@ mod tests {
     #[tokio::test]
     async fn does_not_retry_successful_missing_lookup() {
         let mut attempts = 0usize;
-        let result = with_lookup_retries_using_delays(
-            "ens.eth",
-            "contenthash",
-            &[0, 0],
-            || {
-                attempts += 1;
-                async move { Ok(ContenthashRecord::Missing) }
-            },
-        )
+        let result = with_lookup_retries_using_delays("ens.eth", "contenthash", &[0, 0], || {
+            attempts += 1;
+            async move { Ok(ContenthashRecord::Missing) }
+        })
         .await
         .expect("successful lookup should return immediately");
 
@@ -1681,15 +1636,10 @@ mod tests {
     #[tokio::test]
     async fn does_not_retry_non_retryable_lookup_failure() {
         let mut attempts = 0usize;
-        let err = with_lookup_retries_using_delays(
-            "ens.eth",
-            "contenthash",
-            &[0, 0],
-            || {
-                attempts += 1;
-                async move { Err::<(), _>(eyre::eyre!("execution reverted")) }
-            },
-        )
+        let err = with_lookup_retries_using_delays("ens.eth", "contenthash", &[0, 0], || {
+            attempts += 1;
+            async move { Err::<(), _>(eyre::eyre!("execution reverted")) }
+        })
         .await
         .expect_err("non-retryable error should bubble immediately");
 
@@ -1728,12 +1678,190 @@ mod tests {
     }
 
     #[test]
-    fn dns_encodes_name() {
-        let encoded = dns_encode_name("scottrepreneur.eth").expect("dns encoding should succeed");
+    fn normalizes_and_encodes_ens_name_for_universal_resolver() {
+        let call = build_ens_resolve_call("ScottRepreneur.ETH.", |node| {
+            EnsResolver::contenthashCall { node }
+        })
+        .unwrap();
         assert_eq!(
-            hex::encode(encoded.as_ref()),
+            hex::encode(&call.name),
             "0e73636f747472657072656e6575720365746800"
         );
+        assert_eq!(
+            EnsResolver::contenthashCall::abi_decode(&call.data)
+                .unwrap()
+                .node,
+            namehash("scottrepreneur.eth")
+        );
+        assert!(build_ens_resolve_call("not..eth", |node| EnsResolver::addrCall { node }).is_err());
+    }
+
+    #[test]
+    fn decodes_browser_punycode_before_ens_normalization() {
+        let profile = |node| EnsResolver::contenthashCall { node };
+        let ascii = build_ens_resolve_call("xn--caf-dma.eth", profile).unwrap();
+        let unicode = build_ens_resolve_call("café.eth", profile).unwrap();
+        assert_eq!(ascii.name, unicode.name);
+        assert_eq!(ascii.data, unicode.data);
+    }
+
+    #[tokio::test]
+    async fn uses_canonical_proxy_and_decodes_nested_contenthash() {
+        let mock = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(mock.clone())
+            .erased();
+        let gateway = build_ccip_gateway_client().unwrap();
+        let cid = test_cid(0x70, b"ens-v2-ipfs");
+        let contenthash = encode_contenthash(IPFS_CODEC, &cid);
+        let outer =
+            UniversalResolver::resolveCall::abi_encode_returns(&UniversalResolver::resolveReturn {
+                result: EnsResolver::contenthashCall::abi_encode_returns(&contenthash).into(),
+                resolver: address!("0x1111111111111111111111111111111111111111"),
+            });
+        mock.push_success(&AlloyBytes::from(outer));
+
+        let result = resolve_ens_record(&provider, &gateway, "wild.example.eth", |node| {
+            EnsResolver::contenthashCall { node }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            inspect_contenthash(&result.value),
+            ContenthashRecord::Supported(ResolvedContenthash::Ipfs(cid.to_string()))
+        );
+        assert_eq!(result.resolution, ContenthashResolution::Onchain);
+
+        let requests = mock.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method(), "eth_call");
+        let params: serde_json::Value =
+            serde_json::from_str(requests[0].params().unwrap().get()).unwrap();
+        assert_eq!(params[0]["to"], format!("{UNIVERSAL_RESOLVER_ADDRESS:#x}"));
+        let input: AlloyBytes = params[0]["input"].as_str().unwrap().parse().unwrap();
+        let call = UniversalResolver::resolveCall::abi_decode(&input).unwrap();
+        assert_eq!(call.name.as_ref(), b"\x04wild\x07example\x03eth\0");
+    }
+
+    #[tokio::test]
+    async fn only_typed_missing_record_errors_become_none() {
+        let mock = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(mock.clone())
+            .erased();
+        let gateway = build_ccip_gateway_client().unwrap();
+        let profile = |node| EnsResolver::addrCall { node };
+        let name = "not-registered.eth";
+        let call = build_ens_resolve_call(name, profile).unwrap();
+        let revert = ResolverNotFound { name: call.name }.abi_encode();
+        mock.push_failure_msg(format!("execution reverted: 0x{}", hex::encode(revert)));
+        assert!(
+            resolve_ens_record(&provider, &gateway, name, profile)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        mock.push_failure_msg("execution reverted");
+        assert!(
+            resolve_ens_record(&provider, &gateway, name, profile)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_ccip_sender_mismatch_before_requesting_a_gateway() {
+        let mock = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(mock.clone())
+            .erased();
+        let gateway = build_ccip_gateway_client().unwrap();
+        let lookup = OffchainLookup {
+            sender: Address::ZERO,
+            urls: vec![],
+            call_data: AlloyBytes::new(),
+            callback_function: [0; 4].into(),
+            extra_data: AlloyBytes::new(),
+        };
+        mock.push_failure_msg(format!(
+            "execution reverted: 0x{}",
+            hex::encode(lookup.abi_encode())
+        ));
+        let err = resolve_ens_record(&provider, &gateway, "wild.example.eth", |node| {
+            EnsResolver::addrCall { node }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("sender does not match"));
+        assert_eq!(mock.take_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live Ethereum mainnet RPC and CCIP-Read gateway"]
+    async fn live_ens_v1_and_v2_resolution() {
+        let rpc = std::env::var("NEOMIST_TEST_ENS_RPC")
+            .unwrap_or_else(|_| "https://ethereum-rpc.publicnode.com".into());
+        let provider = ProviderBuilder::new()
+            .connect_http(rpc.parse().unwrap())
+            .erased();
+        let gateway = build_ccip_gateway_client().unwrap();
+        let addr_profile = |node| EnsResolver::addrCall { node };
+        let contenthash_profile = |node| EnsResolver::contenthashCall { node };
+
+        for name in [
+            "vitalik.eth",
+            "scottrepreneur.eth",
+            "wild.ur.integration-tests.eth",
+        ] {
+            let record = resolve_ens_record(&provider, &gateway, name, contenthash_profile)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: {err:#}"))
+                .unwrap_or_else(|| panic!("{name}: missing contenthash"));
+            assert!(
+                matches!(
+                    inspect_contenthash(&record.value),
+                    ContenthashRecord::Supported(_)
+                ),
+                "{name}"
+            );
+        }
+
+        let missing = resolve_ens_record(
+            &provider,
+            &gateway,
+            "neomist-ens-missing-ef704bc1.eth",
+            contenthash_profile,
+        )
+        .await
+        .unwrap();
+        assert!(missing.is_none());
+
+        let ur = resolve_ens_record(
+            &provider,
+            &gateway,
+            "ur.integration-tests.eth",
+            addr_profile,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ur.value,
+            address!("0x2222222222222222222222222222222222222222")
+        );
+
+        let offchain =
+            resolve_ens_record(&provider, &gateway, "test.offchaindemo.eth", addr_profile)
+                .await
+                .unwrap_or_else(|err| panic!("CCIP-Read: {err:#}"))
+                .unwrap();
+        assert_eq!(
+            offchain.value,
+            address!("0x779981590E7Ccc0CFAe8040Ce7151324747cDb97")
+        );
+        assert_eq!(offchain.resolution, ContenthashResolution::CcipRead);
     }
 
     #[test]
@@ -1792,7 +1920,10 @@ mod tests {
         let cid = test_cid(0x70, b"neomist-swarm");
         let bytes = encode_contenthash(0xe4, &cid);
 
-        assert_eq!(inspect_contenthash(&bytes), ContenthashRecord::UnsupportedCodec(0xe4));
+        assert_eq!(
+            inspect_contenthash(&bytes),
+            ContenthashRecord::UnsupportedCodec(0xe4)
+        );
     }
 
     #[test]

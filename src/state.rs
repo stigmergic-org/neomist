@@ -19,6 +19,7 @@ pub struct AppState {
     pub helios_has_synced: Arc<AtomicBool>,
     pub helios_runtime: Option<Arc<HeliosRuntime>>,
     pub ens_provider: Arc<DynProvider>,
+    pub ccip_gateway_client: reqwest::Client,
     pub http_client: reqwest::Client,
     pub managed_ipfs: bool,
     pub ipfs_gateway_port: u16,
