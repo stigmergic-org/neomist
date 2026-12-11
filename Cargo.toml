@@ -6,14 +6,14 @@ license = "GPL-3.0-only"
 
 [dependencies]
 alloy-primitives = "1.5"
-alloy = { version = "1.6", features = ["contract", "ens", "providers", "reqwest", "sol-types"] }
+alloy = { version = "2.1", features = ["contract", "ens", "providers", "reqwest", "sol-types"] }
 axum = { version = "0.7", features = ["tokio", "http1"] }
 cid = "0.11"
 directories = "6.0"
 eyre = "0.6"
 flate2 = "1.0"
 hex = "0.4"
-helios = { git = "https://github.com/a16z/helios", branch = "master" }
+helios = { git = "https://github.com/a16z/helios", tag = "0.12.2" }
 hickory-proto = "0.24"
 image = "0.25"
 base64 = "0.22"
