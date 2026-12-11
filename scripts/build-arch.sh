@@ -3,39 +3,65 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE_NAME="${NEOMIST_ARCH_PACKAGE_NAME:-neomist}"
+PACKAGE_NAME=neomist
 OUTPUT_DIR="${NEOMIST_OUTPUT_DIR:-${ROOT_DIR}/dist}"
 WORK_DIR="${NEOMIST_ARCH_WORK_DIR:-${ROOT_DIR}/dist/arch}"
 PKGBUILD_SOURCE="${ROOT_DIR}/packaging/arch/PKGBUILD"
-BUILD_LOCAL=0
+SOURCE_MODE=release
+RELEASE_SHA256=''
 SYNC_DEPS=1
+LINT=0
 
 usage() {
     cat <<'EOF'
 Build NeoMist Arch Linux package.
 
 Usage:
-  scripts/build-arch.sh [--local] [--skip-syncdeps]
+  scripts/build-arch.sh (--local | --tag | --release-sha256 SHA256) [--skip-syncdeps] [--lint]
 
 Options:
-  --local          Build from the current checkout instead of the release source in PKGBUILD
-  --skip-syncdeps  Do not pass --syncdeps to makepkg
-  -h, --help      Show help
+  --local                  Build from the current working tree
+  --tag                    Build from the checked-out v<version> tag using git archive
+  --release-sha256 SHA256   Build from the upstream tag archive using its known SHA-256
+  --skip-syncdeps           Do not pass --syncdeps to makepkg
+  --lint                    Run namcap on the generated PKGBUILD and package
+  -h, --help                Show help
 
 Environment:
-  NEOMIST_ARCH_PACKAGE_NAME  Arch package name (default: neomist)
   NEOMIST_OUTPUT_DIR         Output directory (default: dist)
-  NEOMIST_ARCH_WORK_DIR      Working directory (default: dist/arch)
+  NEOMIST_ARCH_WORK_DIR      Parent directory for temporary builds (default: dist/arch)
 EOF
+}
+
+die() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+set_source_mode() {
+    [[ "$SOURCE_MODE" == release && -z "$RELEASE_SHA256" ]] || die 'Select only one source mode.'
+    SOURCE_MODE=$1
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --local)
-            BUILD_LOCAL=1
+            set_source_mode local
+            ;;
+        --tag)
+            set_source_mode tag
+            ;;
+        --release-sha256)
+            set_source_mode release
+            [[ $# -ge 2 && "$2" =~ ^[0-9a-f]{64}$ ]] || die 'Expected a lowercase SHA-256 digest.'
+            RELEASE_SHA256=$2
+            shift
             ;;
         --skip-syncdeps)
             SYNC_DEPS=0
+            ;;
+        --lint)
+            LINT=1
             ;;
         -h|--help)
             usage
@@ -50,7 +76,18 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-for command_name in awk makepkg sed sha256sum tar; do
+if [[ "$SOURCE_MODE" == release && -z "$RELEASE_SHA256" ]]; then
+    die 'Choose --local, --tag, or --release-sha256 SHA256. Unverified release downloads are not supported.'
+fi
+
+required_commands=(awk makepkg sed sha256sum tar)
+if [[ "$SOURCE_MODE" != release ]]; then
+    required_commands+=(git)
+fi
+if [[ "$LINT" -eq 1 ]]; then
+    required_commands+=(namcap)
+fi
+for command_name in "${required_commands[@]}"; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
         printf 'Missing required command: %s\n' "$command_name" >&2
         exit 1
@@ -62,11 +99,8 @@ if [[ ! -f "$PKGBUILD_SOURCE" ]]; then
     exit 1
 fi
 
-version="$({ awk -F '"' '/^version = "/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml"; } || true)"
-if [[ -z "$version" ]]; then
-    printf 'Failed to resolve package version from Cargo.toml.\n' >&2
-    exit 1
-fi
+version="$(awk -F '"' '/^version = "/ { print $2; exit }' "${ROOT_DIR}/Cargo.toml")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Expected a MAJOR.MINOR.PATCH version in Cargo.toml.'
 
 detect_arch() {
     case "$(uname -m)" in
@@ -84,11 +118,6 @@ archive_current_checkout() {
     local output_path=$1
     local prefix="${PACKAGE_NAME}-${version}/"
 
-    if ! command -v git >/dev/null 2>&1; then
-        printf 'Missing required command for --local: git\n' >&2
-        exit 1
-    fi
-
     (
         cd "$ROOT_DIR"
         git ls-files -z --cached --others --exclude-standard |
@@ -96,39 +125,48 @@ archive_current_checkout() {
     )
 }
 
-prepare_pkgbuild() {
-    local build_dir=$1
-    local pkgbuild_path="${build_dir}/PKGBUILD"
+archive_release_tag() {
+    local ref="refs/tags/v${version}"
+    local tag_commit
 
-    mkdir -p "$build_dir"
+    tag_commit="$(git -C "$ROOT_DIR" rev-parse --verify "${ref}^{commit}")" \
+        || die "Missing local tag v${version}. Fetch the tag and check it out first."
+    [[ "$tag_commit" == "$(git -C "$ROOT_DIR" rev-parse HEAD)" ]] \
+        || die "HEAD is not the commit tagged v${version}."
+
+    git -C "$ROOT_DIR" archive --format=tar.gz --prefix="${PACKAGE_NAME}-${version}/" \
+        --output="$1" "$tag_commit"
+}
+
+prepare_pkgbuild() {
+    local pkgbuild_path="${BUILD_DIR}/PKGBUILD"
+    local checksum="$RELEASE_SHA256"
+
     cp "$PKGBUILD_SOURCE" "$pkgbuild_path"
     sed -i -e "s/^pkgver=.*/pkgver=${version}/" "$pkgbuild_path"
 
-    if [[ "$BUILD_LOCAL" -eq 1 ]]; then
+    if [[ "$SOURCE_MODE" != release ]]; then
         local source_name="${PACKAGE_NAME}-${version}.tar.gz"
-        local source_path="${build_dir}/${source_name}"
-        archive_current_checkout "$source_path"
-        cp "$source_path" "${SRCDEST_DIR}/${source_name}"
-        local checksum
+        local source_path="${BUILD_DIR}/${source_name}"
+        if [[ "$SOURCE_MODE" == tag ]]; then
+            archive_release_tag "$source_path"
+        else
+            archive_current_checkout "$source_path"
+        fi
         checksum="$(sha256sum "$source_path" | awk '{ print $1 }')"
 
-        sed -i \
-            -e "s#^source=.*#source=('${source_name}')#" \
-            -e "s/^sha256sums=.*/sha256sums=('${checksum}')/" \
-            "$pkgbuild_path"
+        sed -i -e "s#^source=.*#source=('${source_name}')#" "$pkgbuild_path"
     fi
+    sed -i -e "s/^sha256sums=.*/sha256sums=('${checksum}')/" "$pkgbuild_path"
 }
 
 arch="$(detect_arch)"
-BUILD_DIR="${WORK_DIR}/makepkg"
-PKGDEST_DIR="${OUTPUT_DIR}"
-SRCDEST_DIR="${WORK_DIR}/sources"
-BUILDDIR="${WORK_DIR}/build"
+mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
+BUILD_DIR="$(mktemp -d "$(cd "$WORK_DIR" && pwd)/makepkg.XXXXXX")"
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
 release_pkg="${OUTPUT_DIR}/${PACKAGE_NAME}-${version}-linux-${arch}.pkg.tar.zst"
 
-rm -rf "$BUILD_DIR" "${BUILDDIR}/${PACKAGE_NAME}"
-mkdir -p "$BUILD_DIR" "$PKGDEST_DIR" "$SRCDEST_DIR" "$BUILDDIR"
-prepare_pkgbuild "$BUILD_DIR"
+prepare_pkgbuild
 
 makepkg_args=(--clean --cleanbuild --force --noconfirm)
 if [[ "$SYNC_DEPS" -eq 1 ]]; then
@@ -137,16 +175,20 @@ fi
 
 (
     cd "$BUILD_DIR"
-    PKGDEST="$PKGDEST_DIR" SRCDEST="$SRCDEST_DIR" BUILDDIR="$BUILDDIR" makepkg "${makepkg_args[@]}"
+    if [[ "$LINT" -eq 1 ]]; then
+        namcap PKGBUILD
+    fi
+    PKGDEST="$BUILD_DIR" SRCDEST="$BUILD_DIR" BUILDDIR="$BUILD_DIR" PKGEXT='.pkg.tar.zst' \
+        makepkg "${makepkg_args[@]}"
 )
 
 shopt -s nullglob
-built_packages=("${OUTPUT_DIR}/${PACKAGE_NAME}-${version}-"*-"${arch}.pkg.tar.zst")
+built_packages=("${BUILD_DIR}/${PACKAGE_NAME}-${version}-"*-"${arch}.pkg.tar.zst")
 shopt -u nullglob
 
-if [[ "${#built_packages[@]}" -eq 0 ]]; then
-    printf 'Arch package build finished, but no package artifact was found.\n' >&2
-    exit 1
+[[ "${#built_packages[@]}" -eq 1 ]] || die 'Expected exactly one NeoMist package artifact.'
+if [[ "$LINT" -eq 1 ]]; then
+    namcap "${built_packages[0]}"
 fi
 
 cp "${built_packages[0]}" "$release_pkg"

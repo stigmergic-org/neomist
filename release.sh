@@ -527,15 +527,25 @@ download_linux_release_artifacts() {
 
 collect_linux_release_assets() {
     local artifact_dir=$1
-    local path
+    local release_tag=$2
+    local expected_arch="neomist-${release_tag#v}-linux-x86_64.pkg.tar.zst"
+    local path arch_count=0
 
     release_assets=()
     while IFS= read -r -d '' path; do
         release_assets+=("$path")
-    done < <(find "$artifact_dir" -type f \( -name '*.deb' -o -name '*.AppImage' \) -print0)
+        if [[ "${path##*/}" == "$expected_arch" ]]; then
+            arch_count=$((arch_count + 1))
+        fi
+    done < <(find "$artifact_dir" -type f \( -name '*.deb' -o -name '*.AppImage' -o -name "$expected_arch" \) -print0)
 
     if [[ "${#release_assets[@]}" -eq 0 ]]; then
         die 'No Linux release artifacts downloaded from GitHub workflow.'
+    fi
+
+    # Older tags did not build an Arch package and must still work with --backfill.
+    if git cat-file -e "${release_tag}:packaging/arch/PKGBUILD" 2>/dev/null && [[ "$arch_count" -ne 1 ]]; then
+        die "Expected exactly one Arch release artifact: ${expected_arch}"
     fi
 }
 
@@ -672,7 +682,7 @@ if [[ -n "$BACKFILL_VERSION" ]]; then
     printf 'Resolving existing GitHub workflow %s run for %s...\n' "$LINUX_WORKFLOW_FILE" "$release_tag"
     linux_run_id="$(wait_for_linux_packages_run "$release_repo_slug" "$release_commit_sha" '1970-01-01T00:00:00Z')"
     download_linux_release_artifacts "$release_repo_slug" "$linux_run_id" "$release_artifact_dir"
-    collect_linux_release_assets "$release_artifact_dir"
+    collect_linux_release_assets "$release_artifact_dir" "$release_tag"
 
     if [[ "${#selected_macos_assets[@]}" -gt 0 ]]; then
         release_assets+=("${selected_macos_assets[@]}")
@@ -857,7 +867,7 @@ trap cleanup EXIT
 printf 'Waiting for GitHub workflow %s to finish...\n' "$LINUX_WORKFLOW_FILE"
 linux_run_id="$(wait_for_linux_packages_run "$release_repo_slug" "$release_commit_sha" "$release_started_at")"
 download_linux_release_artifacts "$release_repo_slug" "$linux_run_id" "$release_artifact_dir"
-collect_linux_release_assets "$release_artifact_dir"
+collect_linux_release_assets "$release_artifact_dir" "$release_tag"
 
 if [[ -n "$macos_pkg_path" ]]; then
     release_assets+=("$macos_pkg_path")

@@ -2,6 +2,7 @@ name: Linux Packages
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
     tags:
       - 'v*'
@@ -32,6 +33,7 @@ jobs:
 
   deb:
     name: Debian Package (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     needs: prepare
 
@@ -80,6 +82,7 @@ jobs:
 
   appimage:
     name: AppImage (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     needs: prepare
 
@@ -134,46 +137,28 @@ jobs:
       image: archlinux:base-devel
 
     steps:
+      - name: Install Git and packaging tools
+        run: pacman -Syu --noconfirm --needed git namcap rust
+
       - name: Checkout
         uses: actions/checkout@v6
-
-      - name: Install build dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            ca-certificates-utils \
-            cargo \
-            cmake \
-            git \
-            glib2 \
-            gtk3 \
-            libayatana-appindicator \
-            libcap \
-            namcap \
-            nodejs \
-            npm \
-            openssl \
-            pkgconf \
-            polkit \
-            rust \
-            sudo \
-            systemd \
-            xdg-utils
+        with:
+          persist-credentials: false
 
       - name: Prepare makepkg user
         run: |
           useradd -m builder
-          printf 'builder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/builder
+          printf 'builder ALL=(root) NOPASSWD: /usr/bin/pacman\n' > /etc/sudoers.d/builder
           chmod 0440 /etc/sudoers.d/builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
 
-      - name: Validate PKGBUILD
-        run: sudo -u builder env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash -lc 'cd "$GITHUB_WORKSPACE" && namcap packaging/arch/PKGBUILD || true'
-
       - name: Build Arch package
-        run: sudo -u builder env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash -lc 'cd "$GITHUB_WORKSPACE" && scripts/build-arch.sh --local'
-
-      - name: Validate Arch artifact
-        run: sudo -u builder env GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash -lc 'cd "$GITHUB_WORKSPACE" && namcap dist/neomist-${{ needs.prepare.outputs.version }}-linux-x86_64.pkg.tar.zst || true'
+        run: |
+          source_mode=--local
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            source_mode=--tag
+          fi
+          sudo -Hu builder "$GITHUB_WORKSPACE/scripts/build-arch.sh" "$source_mode" --lint
 
       - name: Upload Arch artifact
         uses: actions/upload-artifact@v7
@@ -181,3 +166,35 @@ jobs:
           name: neomist-${{ needs.prepare.outputs.version }}-linux-x86_64.pkg.tar.zst
           path: dist/neomist-${{ needs.prepare.outputs.version }}-linux-x86_64.pkg.tar.zst
           if-no-files-found: error
+
+  arch-smoke:
+    name: Arch Package Install Check
+    runs-on: ubuntu-24.04
+    needs: [prepare, arch]
+    container:
+      image: archlinux:base
+
+    steps:
+      - name: Download Arch package
+        uses: actions/download-artifact@v8
+        with:
+          name: neomist-${{ needs.prepare.outputs.version }}-linux-x86_64.pkg.tar.zst
+
+      - name: Install and verify package
+        shell: bash
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm ./neomist-*.pkg.tar.zst
+          pacman -Q neomist
+          ldd /usr/bin/neomist | tee /tmp/neomist-ldd
+          if grep -F 'not found' /tmp/neomist-ldd; then
+            exit 1
+          fi
+          neomist --help
+          test -f /usr/share/applications/eth.neomist.app.desktop
+          test -x /usr/bin/update-ca-trust
+          test -x /usr/bin/pkexec
+          test -x /usr/bin/setcap
+          test -x /usr/bin/xdg-open
+          pacman -R --noconfirm neomist
+          test ! -e /usr/bin/neomist

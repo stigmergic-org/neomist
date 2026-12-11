@@ -126,6 +126,8 @@ More packaging details live in `packaging/macos/README.md`.
 
 ## Linux Packaging
 
+For Arch Linux x86_64, see the [Arch install and setup guide](packaging/arch/README.md).
+
 Build a Debian package:
 
 ```bash
@@ -171,7 +173,7 @@ Backfill GitHub release for existing tag:
 - creates `chore(release): v<version>` when version files change, tags `v<version>`, and pushes current branch plus tag to upstream remote
 - tag push triggers `Linux Packages`
 - on macOS, prompts for optional signed pkg build and notarization after push
-- waits for GitHub `Linux Packages` workflow, downloads `.deb` and `.AppImage` artifacts, then creates GitHub release with those plus optional macOS `.pkg`
+- waits for GitHub `Linux Packages` workflow, downloads `.deb`, `.AppImage`, and Arch `.pkg.tar.zst` artifacts, then creates a GitHub release with those plus optional macOS `.pkg`
 - `--backfill <version>` skips commit/tag push, pulls existing workflow artifacts for `v<version>`, and creates GitHub release for that tag
 - requires authenticated `gh` CLI and GitHub upstream remote
 - use `./release.sh --dry-run` to preview without changing git state

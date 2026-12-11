@@ -36,14 +36,6 @@ const FIREFOX_POLICIES_PATH: &str = "/etc/firefox/policies/policies.json";
 const FIREFOX_POLICY_DEVICE_NAME: &str = "NeoMist System Trust";
 const DEBIAN_CA_CERT_DIR: &str = "/usr/local/share/ca-certificates";
 const ARCH_CA_CERT_DIR: &str = "/etc/ca-certificates/trust-source/anchors";
-const COMMON_SYSTEM_COMMAND_DIRS: &[&str] = &[
-    "/usr/local/sbin",
-    "/usr/local/bin",
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin",
-];
 const CERT_DIR_MODE: u32 = 0o700;
 const PRIVATE_KEY_MODE: u32 = 0o600;
 const CERT_FILE_MODE: u32 = 0o644;
@@ -52,25 +44,20 @@ const CERT_SCHEMA_VERSION: &str = "2";
 static SERIAL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LinuxCaStoreDefinition {
+struct LinuxCaStore {
     cert_dir: &'static str,
     refresh_command: &'static str,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LinuxCaStore {
-    cert_dir: &'static str,
-    refresh_command: String,
-}
-
-const LINUX_CA_STORE_DEFINITIONS: &[LinuxCaStoreDefinition] = &[
-    LinuxCaStoreDefinition {
+// These commands may run under pkexec. Never derive their paths from the user's environment.
+const LINUX_CA_STORES: &[LinuxCaStore] = &[
+    LinuxCaStore {
         cert_dir: DEBIAN_CA_CERT_DIR,
-        refresh_command: "update-ca-certificates",
+        refresh_command: "/usr/sbin/update-ca-certificates",
     },
-    LinuxCaStoreDefinition {
+    LinuxCaStore {
         cert_dir: ARCH_CA_CERT_DIR,
-        refresh_command: "update-ca-trust",
+        refresh_command: "/usr/bin/update-ca-trust",
     },
 ];
 
@@ -579,6 +566,7 @@ fn install_root_linux(cert_path: &Path) -> Result<()> {
     let firefox_policy = render_linux_firefox_policy_with_neomist(
         existing_linux_firefox_policy()?.as_deref(),
         &ca_file,
+        linux_p11_kit_trust_path(),
     )?;
     let temp_policy_path = write_linux_firefox_policy_tempfile(&firefox_policy)?;
     let script = format!(
@@ -589,7 +577,7 @@ fn install_root_linux(cert_path: &Path) -> Result<()> {
         shell_quote_str(&ca_file),
         shell_quote_path(&temp_policy_path),
         shell_quote_str(FIREFOX_POLICIES_PATH),
-        shell_quote_str(&ca_store.refresh_command),
+        shell_quote_str(ca_store.refresh_command),
     );
     let status = Command::new("pkexec")
         .arg("/bin/sh")
@@ -614,6 +602,7 @@ fn install_root_linux_noninteractive_with_store(
     let firefox_policy = render_linux_firefox_policy_with_neomist(
         existing_linux_firefox_policy()?.as_deref(),
         &ca_file.to_string_lossy(),
+        linux_p11_kit_trust_path(),
     )?;
 
     fs::create_dir_all(ca_store.cert_dir).wrap_err("Failed to create CA certificate directory")?;
@@ -792,7 +781,7 @@ fn uninstall_linux(data_dir: &Path) -> Result<()> {
     let script = format!(
         "{} && {policy_command} && {}",
         linux_ca_cleanup_shell_fragment(),
-        shell_quote_str(&ca_store.refresh_command),
+        shell_quote_str(ca_store.refresh_command),
     );
     let status = Command::new("pkexec")
         .arg("/bin/sh")
@@ -847,7 +836,7 @@ fn cleanup_cert_files(data_dir: &Path) -> Result<()> {
 }
 
 fn remove_neomist_ca_files() -> Result<()> {
-    for ca_store in LINUX_CA_STORE_DEFINITIONS {
+    for ca_store in LINUX_CA_STORES {
         let ca_dir = Path::new(ca_store.cert_dir);
         if !ca_dir.exists() {
             continue;
@@ -869,7 +858,7 @@ fn remove_neomist_ca_files() -> Result<()> {
 }
 
 fn refresh_linux_ca_store(ca_store: &LinuxCaStore) -> Result<()> {
-    let status = Command::new(&ca_store.refresh_command)
+    let status = Command::new(ca_store.refresh_command)
         .status()
         .wrap_err("Failed to refresh system CA certificates")?;
 
@@ -881,37 +870,21 @@ fn refresh_linux_ca_store(ca_store: &LinuxCaStore) -> Result<()> {
 }
 
 fn linux_ca_store() -> Result<LinuxCaStore> {
-    linux_ca_store_for_command_resolver(resolve_command_path)
+    linux_ca_store_for_executable_check(|path| is_executable_file(Path::new(path)))
 }
 
-fn linux_ca_store_for_command_resolver(
-    mut resolve_command: impl FnMut(&str) -> Option<String>,
+fn linux_ca_store_for_executable_check(
+    mut is_executable: impl FnMut(&str) -> bool,
 ) -> Result<LinuxCaStore> {
-    for definition in LINUX_CA_STORE_DEFINITIONS {
-        if let Some(refresh_command) = resolve_command(definition.refresh_command) {
-            return Ok(LinuxCaStore {
-                cert_dir: definition.cert_dir,
-                refresh_command,
-            });
-        }
-    }
-
-    Err(eyre::eyre!(
-        "No supported Linux CA trust refresh command found. Install ca-certificates on Debian/Ubuntu or ca-certificates-utils on Arch."
-    ))
-}
-
-fn resolve_command_path(command: &str) -> Option<String> {
-    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    search_dirs.extend(COMMON_SYSTEM_COMMAND_DIRS.iter().map(PathBuf::from));
-
-    search_dirs
-        .into_iter()
-        .map(|dir| dir.join(command))
-        .find(|path| is_executable_file(path))
-        .map(|path| path.to_string_lossy().into_owned())
+    LINUX_CA_STORES
+        .iter()
+        .copied()
+        .find(|store| is_executable(store.refresh_command))
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "No supported Linux CA trust refresh command found. Install ca-certificates on Debian/Ubuntu or ca-certificates-utils on Arch."
+            )
+        })
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -925,7 +898,7 @@ fn linux_ca_file_for_fingerprint(ca_store: &LinuxCaStore, fingerprint: &str) -> 
 }
 
 fn linux_ca_cleanup_shell_fragment() -> String {
-    let patterns = LINUX_CA_STORE_DEFINITIONS
+    let patterns = LINUX_CA_STORES
         .iter()
         .map(|ca_store| format!("{}/{CA_CERT_PREFIX}-*.crt", ca_store.cert_dir))
         .collect::<Vec<_>>()
@@ -1006,7 +979,7 @@ fn cert_fingerprint_sha1(cert_path: &Path) -> Result<String> {
 mod tests {
     use super::{
         ARCH_CA_CERT_DIR, DEBIAN_CA_CERT_DIR, FIREFOX_POLICY_DEVICE_NAME,
-        is_neomist_firefox_certificate_policy_entry, linux_ca_store_for_command_resolver,
+        is_neomist_firefox_certificate_policy_entry, linux_ca_store_for_executable_check,
         linux_firefox_policy_has_neomist_cert, render_linux_firefox_policy_with_neomist,
         render_linux_firefox_policy_without_neomist,
     };
@@ -1029,15 +1002,26 @@ mod tests {
 
         let updated = render_linux_firefox_policy_with_neomist(
             Some(existing),
-            "/usr/local/share/ca-certificates/neomist-ca-new.crt",
+            "/etc/ca-certificates/trust-source/anchors/neomist-ca-new.crt",
+            Some("/usr/lib/pkcs11/p11-kit-trust.so"),
         )
         .unwrap();
 
         assert!(updated.contains("/opt/acme/internal-root.pem"));
-        assert!(updated.contains("/usr/local/share/ca-certificates/neomist-ca-new.crt"));
+        assert!(updated.contains("/etc/ca-certificates/trust-source/anchors/neomist-ca-new.crt"));
         assert!(!updated.contains("/usr/local/share/ca-certificates/neomist-ca-old.crt"));
         assert!(updated.contains(FIREFOX_POLICY_DEVICE_NAME));
+        assert!(updated.contains("/usr/lib/pkcs11/p11-kit-trust.so"));
         assert!(updated.contains("https://example.com"));
+    }
+
+    #[test]
+    fn firefox_policy_installs_cert_when_p11_kit_is_unavailable() {
+        let ca_file = "/etc/ca-certificates/trust-source/anchors/neomist-ca-new.crt";
+        let updated = render_linux_firefox_policy_with_neomist(None, ca_file, None).unwrap();
+
+        assert!(linux_firefox_policy_has_neomist_cert(Some(&updated), ca_file).unwrap());
+        assert!(!updated.contains(FIREFOX_POLICY_DEVICE_NAME));
     }
 
     #[test]
@@ -1099,12 +1083,7 @@ mod tests {
 
     #[test]
     fn linux_ca_store_prefers_debian_refresh_command() {
-        let store = linux_ca_store_for_command_resolver(|command| match command {
-            "update-ca-certificates" => Some("/usr/sbin/update-ca-certificates".to_string()),
-            "update-ca-trust" => Some("/usr/bin/update-ca-trust".to_string()),
-            _ => None,
-        })
-        .unwrap();
+        let store = linux_ca_store_for_executable_check(|_| true).unwrap();
 
         assert_eq!(store.cert_dir, DEBIAN_CA_CERT_DIR);
         assert_eq!(store.refresh_command, "/usr/sbin/update-ca-certificates");
@@ -1112,14 +1091,23 @@ mod tests {
 
     #[test]
     fn linux_ca_store_supports_arch_refresh_command() {
-        let store = linux_ca_store_for_command_resolver(|command| match command {
-            "update-ca-trust" => Some("/usr/bin/update-ca-trust".to_string()),
-            _ => None,
-        })
-        .unwrap();
+        let store =
+            linux_ca_store_for_executable_check(|path| path == "/usr/bin/update-ca-trust").unwrap();
 
         assert_eq!(store.cert_dir, ARCH_CA_CERT_DIR);
         assert_eq!(store.refresh_command, "/usr/bin/update-ca-trust");
+    }
+
+    #[test]
+    fn linux_ca_store_does_not_search_for_alternate_executables() {
+        let result = linux_ca_store_for_executable_check(|path| {
+            assert!(matches!(
+                path,
+                "/usr/sbin/update-ca-certificates" | "/usr/bin/update-ca-trust"
+            ));
+            false
+        });
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1165,6 +1153,7 @@ fn linux_firefox_policy_has_neomist_cert(existing: Option<&str>, ca_file: &str) 
 fn render_linux_firefox_policy_with_neomist(
     existing: Option<&str>,
     ca_file: &str,
+    p11_kit_path: Option<&str>,
 ) -> Result<String> {
     let mut value = match existing {
         Some(existing) => parse_linux_firefox_policy(existing)?,
@@ -1196,7 +1185,7 @@ fn render_linux_firefox_policy_with_neomist(
     });
     install.push(Value::String(ca_file.to_string()));
 
-    if let Some(p11_kit_path) = linux_p11_kit_trust_path() {
+    if let Some(p11_kit_path) = p11_kit_path {
         let security_devices = policies
             .entry("SecurityDevices".to_string())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -1297,7 +1286,7 @@ fn parse_linux_firefox_policy(existing: &str) -> Result<Value> {
 }
 
 fn is_neomist_firefox_certificate_policy_entry(path: &str) -> bool {
-    LINUX_CA_STORE_DEFINITIONS.iter().any(|ca_store| {
+    LINUX_CA_STORES.iter().any(|ca_store| {
         path.starts_with(&format!("{}/{CA_CERT_PREFIX}-", ca_store.cert_dir))
             && path.ends_with(".crt")
     })

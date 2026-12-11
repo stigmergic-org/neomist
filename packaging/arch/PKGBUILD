@@ -1,12 +1,12 @@
-# Maintainer: NeoMist <packaging@localhost>
+# Build through scripts/build-arch.sh, which sets the version and source checksum.
 
 pkgname=neomist
-pkgver=0.5.2
+pkgver=0.6.2
 pkgrel=1
 pkgdesc='Local-first desktop app for .eth and .wei sites'
 arch=('x86_64')
-url='https://github.com/1001-digital/neomist'
-license=('custom:proprietary')
+url='https://github.com/stigmergic-org/neomist'
+license=('GPL-3.0-only')
 options=('!lto')
 depends=(
   'ca-certificates-utils'
@@ -16,7 +16,7 @@ depends=(
   'gtk3'
   'libayatana-appindicator'
   'libcap'
-  'openssl'
+  'openssl-3'
   'polkit'
   'systemd'
   'xdg-utils'
@@ -30,19 +30,30 @@ makedepends=(
   'pkgconf'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=()
+
+_use_system_libraries() {
+  export OPENSSL_NO_VENDOR=1
+  # The locked openssl-sys version supports OpenSSL 3, not Arch's default OpenSSL 4.
+  export OPENSSL_LIB_DIR=/usr/lib/openssl-3
+  export OPENSSL_INCLUDE_DIR=/usr/include/openssl-3
+  export ZSTD_SYS_USE_PKG_CONFIG=1
+}
 
 build() {
   cd "${srcdir}/${pkgname}-${pkgver}"
 
   npm ci --prefix ui
   npm run --prefix ui build
-  export OPENSSL_NO_VENDOR=1
-  export OPENSSL_DIR=/usr
-  export OPENSSL_LIB_DIR=/usr/lib
-  export OPENSSL_INCLUDE_DIR=/usr/include
-  export ZSTD_SYS_USE_PKG_CONFIG=1
+  _use_system_libraries
   cargo build --release --locked
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  _use_system_libraries
+  cargo test --release --locked
 }
 
 package() {
